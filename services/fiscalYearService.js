@@ -32,10 +32,10 @@ const normalizeSqlDate = (value = new Date()) => {
   return `${year}-${month}-${day}`;
 };
 
-const listFiscalYears = async ({ includeCounts = false } = {}) => {
-  if (!(await hasTable(FISCAL_YEAR_TABLE))) return [];
+const listFiscalYears = async ({ includeCounts = false } = {}, execute = query) => {
+  if (!(await hasTable(FISCAL_YEAR_TABLE, execute))) return [];
 
-  const rows = await query(
+  const rows = await execute(
     `SELECT id, code, bs_start_date, bs_end_date,
             DATE_FORMAT(ad_start_date, '%Y-%m-%d') AS ad_start_date,
             DATE_FORMAT(ad_end_date, '%Y-%m-%d') AS ad_end_date,
@@ -44,14 +44,14 @@ const listFiscalYears = async ({ includeCounts = false } = {}) => {
      ORDER BY ad_start_date DESC`
   );
 
-  if (!includeCounts || !(await hasColumn('orders', 'fiscal_year_id'))) {
+  if (!includeCounts || !(await hasColumn('orders', 'fiscal_year_id', execute))) {
     return rows;
   }
 
-  const counts = await query(
+  const counts = await execute(
     `SELECT fiscal_year_id, COUNT(*) AS order_count
      FROM orders
-     WHERE fiscal_year_id IS NOT NULL
+     WHERE fiscal_year_id IS NOT NULL AND status <> 'BOOKED'
      GROUP BY fiscal_year_id`
   );
   const countById = new Map(
@@ -64,19 +64,19 @@ const listFiscalYears = async ({ includeCounts = false } = {}) => {
   }));
 };
 
-const loadFiscalYearRanges = async () => {
+const loadFiscalYearRanges = async (execute) => {
   if (fiscalYearCache && fiscalYearCacheExpiresAt > Date.now()) {
     return fiscalYearCache;
   }
 
-  fiscalYearCache = await listFiscalYears();
+  fiscalYearCache = await listFiscalYears({}, execute);
   fiscalYearCacheExpiresAt = Date.now() + CACHE_TTL_MS;
   return fiscalYearCache;
 };
 
-const getFiscalYearForDate = async (value = new Date()) => {
+const getFiscalYearForDate = async (value = new Date(), execute) => {
   const sqlDate = normalizeSqlDate(value);
-  const fiscalYears = await loadFiscalYearRanges();
+  const fiscalYears = await loadFiscalYearRanges(execute);
   return (
     fiscalYears.find(
       (year) => sqlDate >= year.ad_start_date && sqlDate <= year.ad_end_date

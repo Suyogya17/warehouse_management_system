@@ -1,11 +1,11 @@
 const { hasColumn, hasTable } = require('./schemaSupport');
 
-const hasOfferCampaignSchema = async () => {
+const hasOfferCampaignSchema = async (execute) => {
   const checks = await Promise.all([
-    hasTable('finished_good_offer_campaigns'),
-    hasTable('finished_good_offer_campaign_users'),
-    hasColumn('finished_goods', 'offer_campaign_id'),
-    hasColumn('order_items', 'offer_campaign_id'),
+    hasTable('finished_good_offer_campaigns', execute),
+    hasTable('finished_good_offer_campaign_users', execute),
+    hasColumn('finished_goods', 'offer_campaign_id', execute),
+    hasColumn('order_items', 'offer_campaign_id', execute),
   ]);
 
   return checks.every(Boolean);
@@ -31,7 +31,7 @@ const getOfferCampaignUsage = async (
      FROM order_items oi
      JOIN orders o ON o.id = oi.order_id
      WHERE o.created_by = ?
-       AND o.status <> 'CANCELLED'
+       AND o.status NOT IN ('CANCELLED', 'BOOKED')
        AND oi.ordered_from_offer = 1
        AND oi.offer_campaign_id IN (${placeholders})${excludeSql}
      GROUP BY oi.offer_campaign_id`,

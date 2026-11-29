@@ -5,6 +5,7 @@ import Button from "../components/Button";
 import Icon from "../components/Icon";
 import NotificationWatcher from "../components/NotificationWatcher";
 import ChatWidget from "../components/ChatWidget";
+import BookingExpiryReminder from "../components/BookingExpiryReminder";
 import { normalizeRole } from "../utils/roles";
 import { canAccessWarehouseBilling, canManageProductVisibility } from "../utils/pagePermissions";
 import { api } from "../services/api";
@@ -29,6 +30,7 @@ const navByRole = {
     { to: "/formulas", label: "Formulas", icon: "formulas" },
     { to: "/production", label: "Production", icon: "production" },
     { to: "/orders", label: "Orders", icon: "orders" },
+    { to: "/stock-bookings", label: "Stock Bookings", icon: "box" },
     { to: "/take-order", label: "Take Customer Order", icon: "cart" },
     { to: "/party-order-report", label: "Party Order Report", icon: "ledger" },
     { to: "/order-shortage-history", label: "Shortage History", icon: "hidden" },
@@ -62,6 +64,7 @@ const navByRole = {
     { to: "/formulas", label: "Formulas", icon: "formulas" },
     { to: "/production", label: "Production", icon: "production" },
     { to: "/orders", label: "Orders", icon: "orders" },
+    { to: "/stock-bookings", label: "Stock Bookings", icon: "box" },
     { to: "/take-order", label: "Take Customer Order", icon: "cart" },
     { to: "/party-order-report", label: "Party Order Report", icon: "ledger" },
     { to: "/order-shortage-history", label: "Shortage History", icon: "hidden" },
@@ -99,6 +102,7 @@ const navByRole = {
     { to: "/offers", label: "Offers", icon: "finishedGoods" },
     { to: "/gallery", label: "Gallery", icon: "image" },
     { to: "/order-customer", label: "Order", icon: "cart" },
+    { to: "/my-bookings", label: "My Bookings", icon: "box" },
   ],
 
   ELDER: [
@@ -659,6 +663,7 @@ export default function AppShell() {
           </div>
 
           {/* PAGE CONTENT */}
+          {normalizeRole(user?.role) === "USER" && token && <BookingExpiryReminder key={user.id} token={token} />}
           <Outlet />
         </main>
       </div>

@@ -49,7 +49,7 @@ const getPartyOrderReport = async (req, res, next) => {
         ? 'o.address'
         : 'NULL';
 
-    const conditions = [];
+    const conditions = ["o.status <> 'BOOKED'"];
     const params = [];
     const dateFrom = datePattern.test(text(req.query.date_from)) ? text(req.query.date_from) : '';
     const dateTo = datePattern.test(text(req.query.date_to)) ? text(req.query.date_to) : '';
@@ -164,7 +164,7 @@ const getPartyOrderReport = async (req, res, next) => {
          FROM user_product_permissions upp
          LEFT JOIN orders allocation_order
            ON allocation_order.created_by = upp.user_id
-          AND allocation_order.status <> 'CANCELLED'
+          AND allocation_order.status NOT IN ('CANCELLED', 'BOOKED')
           AND allocation_order.created_at >= COALESCE(upp.allocation_started_at, '1970-01-01')
          LEFT JOIN order_items oi
            ON oi.order_id = allocation_order.id

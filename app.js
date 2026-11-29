@@ -160,6 +160,18 @@ app.use("/api/formulas", formulaRoutes);
 app.use("/api/productions", productionRoutes);
 app.use("/api/permissions", permissionRoutes);
 app.use("/api/orders", orderRoutes);
+try {
+  app.use("/api/order-bookings", require("./routes/orderBookingRoutes"));
+} catch (error) {
+  console.error("Could not mount /api/order-bookings:", error);
+  app.use("/api/order-bookings", function bookingUnavailable(req, res) {
+    return res.status(503).json({
+      success: false,
+      code: "BOOKING_ROUTE_UNAVAILABLE",
+      message: "Stock bookings are temporarily unavailable.",
+    });
+  });
+}
 app.use('/api/stock-adjustments', stockAdjustmentRoutes);
 app.use("/api/warehouses", warehouseRoutes);
 app.use("/api/advertisements", advertisementRoutes);

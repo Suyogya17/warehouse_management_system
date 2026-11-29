@@ -1,5 +1,5 @@
 import { useEffect, useState, useMemo } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import CreatableSelect from "react-select/creatable";
 
 import {
@@ -17,6 +17,7 @@ import {
   Truck,
   ClipboardCheck,
   Boxes,
+  Clock,
 } from "lucide-react";
 
 // import PageHeader from "../components/PageHeader";
@@ -28,7 +29,11 @@ import StatusBadge from "../../components/StatusBadge";
 import { api, APP_BASE_URL } from "../../services/api";
 import { useAuth } from "../../context/AuthContext";
 import { useToast } from "../../context/ToastContext";
+import { announceDataRefresh } from "../../hooks/useDataRefresh";
+import { useReserveStock } from "../../hooks/useReserveStock";
+import { bookingErrorMessage, bookingProductLabel, formatBookingExpiry, getBookingStatus } from "../../utils/bookings";
 import { getCustomerVisibleStock } from "../../utils/displayStock";
+import { itemsFromCart } from "../../utils/orderCart";
 import { formatEnglishDate, formatNepaliDate, formatNumber, formatTime } from "../../utils/format";
 import {
   findTransportByName,
@@ -49,14 +54,31 @@ export default function UserOrderPage() {
   const { token, user } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const canBook = String(user?.role || "").toUpperCase() === "USER";
+  const bookingId = canBook ? searchParams.get("booking") : null;
   const isAdminOrderEntry = ["ADMIN", "CO_ADMIN"].includes(
     String(user?.role || "").toUpperCase()
   );
   const catalogPath = isAdminOrderEntry ? "/take-order" : "/finished-goods";
 
-  const [cart, setCart] = useState([]);
+  const [savedCart, setCart] = useState([]);
   const [cartLoaded, setCartLoaded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const { reserving, reserveStock } = useReserveStock(token, setCart);
+  const [bookingResult, setBookingResult] = useState(null);
+  const currentBookingResult = bookingResult?.id === bookingId ? bookingResult : null;
+  const booking = currentBookingResult?.data;
+  const cart = bookingId
+    ? (booking && getBookingStatus(booking) === "ACTIVE"
+      ? booking.items.map((item) => ({
+        finished_good_id: item.finished_good_id,
+        qty_ordered: Number(item.qty_pairs),
+        orderBy: "pairs",
+        product: item,
+      }))
+      : [])
+    : savedCart;
 
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
@@ -79,6 +101,7 @@ export default function UserOrderPage() {
     PACKED: "neutral",
     DELIVERED: "success",
     CANCELLED: "danger",
+    BOOKED: "info",
   };
 
   // ─── HELPERS ──────────────────────────────────────
@@ -129,8 +152,34 @@ export default function UserOrderPage() {
 
   useEffect(() => {
     if (!cartLoaded) return;
-    localStorage.setItem("userCart", JSON.stringify(cart));
-  }, [cart, cartLoaded]);
+    localStorage.setItem("userCart", JSON.stringify(savedCart));
+  }, [savedCart, cartLoaded]);
+
+  useEffect(() => {
+    setBookingResult(null);
+    if (!bookingId || !token) return;
+    if (!/^[1-9]\d*$/.test(bookingId)) {
+      setBookingResult({ id: bookingId, error: "Invalid booking number." });
+      return;
+    }
+    let current = true;
+    api.getBooking(bookingId, token)
+      .then(({ data }) => {
+        if (!current) return;
+        setBookingResult({ id: bookingId, data });
+        const details = data?.customer_details;
+        if (details) {
+          setCustomerName(details.customer_name || "");
+          setCustomerPhone(String(details.customer_phone || ""));
+          setCustomerAddress(details.customer_address || "");
+          setPanNumber(String(details.pan_number || ""));
+          setTransportName(details.transport_name || "");
+          setNotes(details.notes || "");
+        }
+      })
+      .catch((error) => { if (current) setBookingResult({ id: bookingId, error: bookingErrorMessage(error) }); });
+    return () => { current = false; };
+  }, [bookingId, token]);
 
   // ─── TOGGLE ORDER TYPE ────────────────────────────
 
@@ -254,6 +303,11 @@ export default function UserOrderPage() {
   // ─── SUBMIT ORDER ─────────────────────────────────
 
   const submitOrder = async () => {
+    if (submitting || reserving) return;
+    if (bookingId && (!booking || getBookingStatus(booking) !== "ACTIVE")) {
+      showToast({ title: "Booking unavailable", message: "Check the booking status in My Bookings.", tone: "error" });
+      return;
+    }
     if (!validateForm()) {
       showToast({ title: "Please fix errors", message: "Check highlighted fields", tone: "error" });
       return;
@@ -262,15 +316,6 @@ export default function UserOrderPage() {
     try {
       setSubmitting(true);
 
-      const items = cart.map((item) => {
-        const cartonsPerBox = Number(item.product?.inner_boxes_per_outer_box || 0);
-        let qtyOrdered = Number(item.qty_ordered || 1);
-        if (item.orderBy === "cartons" && cartonsPerBox > 0) {
-          qtyOrdered = qtyOrdered * cartonsPerBox;
-        }
-        return { finished_good_id: item.finished_good_id, qty_ordered: qtyOrdered };
-      });
-
       const payload = {
         customer_name: customerName.trim(),
         customer_phone: customerPhone.trim(),
@@ -278,7 +323,9 @@ export default function UserOrderPage() {
         pan_number: panNumber.trim(),
         transport_name: transportName.trim(),
         notes: notes.trim(),
-        items,
+        ...(booking
+          ? { booking_id: booking.id, booking_version: booking.version }
+          : { items: itemsFromCart(cart) }),
       };
 
       try {
@@ -306,8 +353,13 @@ export default function UserOrderPage() {
 
       showToast({ title: "Order placed", message: "Your order was placed successfully!", tone: "success" });
 
-      setCart([]);
-      localStorage.removeItem("userCart");
+      if (booking) {
+        announceDataRefresh("bookings");
+        navigate("/order-customer", { replace: true });
+      } else {
+        setCart([]);
+        localStorage.removeItem("userCart");
+      }
       setCustomerName(""); setCustomerPhone(""); setCustomerAddress("");
       setPanNumber(""); setTransportName(""); setSuggestedTransportName(""); setNotes(""); setErrors({});
 
@@ -570,7 +622,7 @@ export default function UserOrderPage() {
             <span className="rounded-xl bg-white/15 p-2"><Boxes size={20} /></span>
             <span className="text-xs font-bold uppercase tracking-wider text-indigo-100">Step 1</span>
           </div>
-          <p className="mt-4 text-sm font-medium text-indigo-100">Products in cart</p>
+          <p className="mt-4 text-sm font-medium text-indigo-100">{bookingId ? "Products in booking" : "Products in cart"}</p>
           <p className="mt-1 text-2xl font-black">{cart.length} {cart.length === 1 ? "item" : "items"}</p>
           <p className="mt-1 text-xs font-semibold text-indigo-100">{formatNumber(totalCartonsInCart)} CTN · {formatNumber(totalPairsInCart)} pairs</p>
         </div>
@@ -595,11 +647,11 @@ export default function UserOrderPage() {
       </div>
 
       <button
-        onClick={() => navigate(catalogPath)}
+        onClick={() => navigate(bookingId ? "/my-bookings" : catalogPath)}
         className="flex items-center gap-2 text-indigo-600 hover:text-indigo-700 font-medium"
       >
         <ArrowLeft size={18} />
-        {isAdminOrderEntry ? "Back to Products" : "Continue Shopping"}
+        {bookingId ? "Back to My Bookings" : isAdminOrderEntry ? "Back to Products" : "Continue Shopping"}
       </button>
 
       <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 flex gap-3">
@@ -613,10 +665,45 @@ export default function UserOrderPage() {
       </div>
 
       {/* CART */}
+      {bookingId ? (
+        <SectionCard title="Reserved products" subtitle={booking && cart.length ? `Held until ${formatBookingExpiry(booking.expires_at)}` : undefined}>
+          {!currentBookingResult ? (
+            <p role="status" className="px-6 py-4 text-sm text-slate-600">Loading booking…</p>
+          ) : currentBookingResult.error || !cart.length ? (
+            <p role="alert" className="px-6 py-4 text-sm text-red-700">
+              {currentBookingResult.error || "This booking is no longer active."}
+            </p>
+          ) : (
+            <div className="px-6 py-4">
+              <table className="w-full text-left text-sm">
+                <thead className="border-b text-slate-600"><tr><th scope="col" className="pb-2">Product</th><th scope="col" className="pb-2 text-right">Pairs</th></tr></thead>
+                <tbody className="divide-y divide-slate-100">
+                  {cart.map(({ finished_good_id, product, qty_ordered }) => (
+                    <tr key={finished_good_id}>
+                      <td className="py-2 pr-2">{bookingProductLabel(product)}</td>
+                      <td className="py-2 text-right tabular-nums">{formatNumber(qty_ordered)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="mt-3 text-sm text-slate-600">To change products or quantities, edit the booking in <Link to="/my-bookings" className="font-medium text-indigo-700 underline">My Bookings</Link>.</p>
+            </div>
+          )}
+        </SectionCard>
+      ) : (
       <SectionCard
         title={<span className="flex items-center gap-2"><ShoppingCart size={19} /> Cart Summary</span>}
         subtitle="Choose cartons for full-case orders, or pairs when a customer needs a smaller quantity."
       >
+        {canBook && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-3">
+            <p className="text-sm text-slate-600">{cart.length ? "Hold eligible stock for 48 hours." : "Add products to reserve stock for 48 hours."}</p>
+            <button type="button" onClick={() => reserveStock(cart)} disabled={!cart.length || reserving || submitting}
+              className="inline-flex items-center gap-2 rounded-xl border border-indigo-200 px-4 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50">
+              <Clock size={16} aria-hidden="true" /> {reserving ? "Reserving…" : "Reserve stock"}
+            </button>
+          </div>
+        )}
         {errors.cart && (
           <div className="mb-4 bg-red-50 border border-red-200 rounded-xl p-4 flex gap-2">
             <AlertCircle className="text-red-500 flex-shrink-0" size={20} />
@@ -637,7 +724,7 @@ export default function UserOrderPage() {
             </button>
           </div>
         ) : (
-          <div className="space-y-3">
+          <fieldset disabled={reserving} aria-label="Cart items" className="min-w-0 space-y-3">
             {cart.map((item) => {
               const cartonsPerBox = Number(item.product?.inner_boxes_per_outer_box || 0);
               const hasCartons = cartonsPerBox > 0;
@@ -772,9 +859,10 @@ export default function UserOrderPage() {
                 <span>{formatNumber(totalPairsInCart)} pairs</span>
               </div>
             </div>
-          </div>
+          </fieldset>
         )}
       </SectionCard>
+      )}
 
       {/* CUSTOMER DETAILS */}
       {cart.length > 0 && (
@@ -962,7 +1050,7 @@ export default function UserOrderPage() {
       {cart.length > 0 && (
         <div className="flex justify-around padding-y-5 gap-3">
           <button
-            onClick={submitOrder} disabled={submitting}
+            onClick={submitOrder} disabled={submitting || reserving}
             className="px-8 py-3 bg-indigo-500 text-white rounded-xl font-semibold hover:bg-indigo-600 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 min-w-[180px] justify-center"
           >
             {submitting ? (
@@ -1001,7 +1089,7 @@ export default function UserOrderPage() {
                         : "border-slate-200 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-700"
                     }`}
                   >
-                    {status === "ALL" ? "All orders" : status.replaceAll("_", " ")} ({count})
+                    {status === "ALL" ? "All orders" : status === "BOOKED" ? "Converted to booking" : status.replaceAll("_", " ")} ({count})
                   </button>
                 );
               })}
@@ -1045,7 +1133,18 @@ export default function UserOrderPage() {
   ),
 },
                 
-                { key: "status", label: "Status", render: (row) => <StatusBadge tone={statusTone[row.status]}>{row.status}</StatusBadge> },
+                {
+                  key: "status",
+                  label: "Status",
+                  render: (row) => (
+                    <div className="space-y-1">
+                      <StatusBadge tone={statusTone[row.status]}>{row.status === "BOOKED" ? "Converted to booking" : row.status}</StatusBadge>
+                      {row.stock_booking_id && (
+                        <Link className="block text-xs font-semibold text-indigo-700 underline" to="/my-bookings">Booking #{row.stock_booking_id}</Link>
+                      )}
+                    </div>
+                  ),
+                },
                 {
                   key: "delivery_notes",
                   label: "DN Number",

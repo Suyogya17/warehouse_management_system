@@ -40,6 +40,7 @@ const statusTone = {
   PACKED: "neutral",
   DELIVERED: "success",
   CANCELLED: "danger",
+  BOOKED: "info",
   "PARTIALLY DELIVERED": "warning",
   "COMPLETED WITH SHORTAGE": "warning",
 };
@@ -53,6 +54,7 @@ const ORDER_STATUS_FILTER_VALUES = new Set([
   "PACKED",
   "DELIVERED",
   "CANCELLED",
+  "BOOKED",
 ]);
 const CANCELLATION_OPTIONS = [
   { value: "DUPLICATE_ORDER", label: "Duplicate order" },
@@ -249,6 +251,7 @@ export default function OrdersPage() {
   const [loadingLockedOrderHistory, setLoadingLockedOrderHistory] = useState(false);
   const [exportingDnOrderId, setExportingDnOrderId] = useState(null);
   const [restoringOrderId, setRestoringOrderId] = useState(null);
+  const [convertingOrderId, setConvertingOrderId] = useState(null);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -1109,6 +1112,30 @@ export default function OrdersPage() {
         title: "Could not undo confirmation",
         message: error.message,
       });
+    }
+  };
+
+  const convertOrderToBooking = async (order) => {
+    if (convertingOrderId !== null) return;
+    if (!window.confirm(`Convert Order #${order.id} to a 48-hour booking for ${order.customer_name}? The customer can place it later from My Bookings.`)) return;
+
+    setConvertingOrderId(Number(order.id));
+    try {
+      const { data } = await api.convertOrderToBooking(order.id, token);
+      setOrders((current) => current.map((row) => row.id === order.id
+        ? { ...row, status: data.status, stock_booking_id: data.booking_id }
+        : row));
+      showToast({
+        tone: "success",
+        title: "Order converted to booking",
+        message: `Booking #${data.booking_id} is available in My Bookings for the customer.`,
+      });
+      announceDataRefresh("orders");
+      await load().catch(console.error);
+    } catch (error) {
+      showToast({ tone: "error", title: "Could not convert order", message: error.message });
+    } finally {
+      setConvertingOrderId(null);
     }
   };
 
@@ -2401,7 +2428,7 @@ export default function OrdersPage() {
                       </span>
                       <span className="text-slate-400">→</span>
                       <StatusBadge tone={statusTone[movement.to_status] || "neutral"}>
-                        {movement.to_status}
+                        {movement.to_status === "BOOKED" ? "Converted to booking" : movement.to_status}
                       </StatusBadge>
                     </div>
                     <div className="text-xs text-slate-500 md:text-right">
@@ -2788,6 +2815,7 @@ export default function OrdersPage() {
               <option value="PACKED">Packed</option>
               <option value="DELIVERED">Completed</option>
               <option value="CANCELLED">Cancelled</option>
+              <option value="BOOKED">Converted to booking</option>
             </select>
           </label>
         </div>
@@ -2916,12 +2944,15 @@ export default function OrdersPage() {
               minWidth: 165,
               align: "center",
               render: (row) => {
-                const displayStatus = row.fulfillment_status || row.status;
+                const displayStatus = row.status === "BOOKED" ? "BOOKED" : row.fulfillment_status || row.status;
                 return (
                   <div className="space-y-1">
                     <StatusBadge tone={statusTone[displayStatus] || statusTone[row.status]}>
-                      {displayStatus}
+                      {displayStatus === "BOOKED" ? "Converted to booking" : displayStatus}
                     </StatusBadge>
+                    {row.stock_booking_id && (
+                      <p className="text-xs text-slate-600">Booking #{row.stock_booking_id}</p>
+                    )}
                     {Number(row.warehouse_fulfillment_count || 0) > 0 ? (
                       <div className="text-xs text-slate-500">
                         {formatNumber(row.delivered_warehouse_count || 0)} of{" "}
@@ -2997,7 +3028,8 @@ export default function OrdersPage() {
                   align: "center",
                   render: (row) => {
                     const canPrint = PRINTABLE_DELIVERY_STATUSES.includes(row.status);
-                    const canChangeStatus = !["DELIVERED", "CANCELLED"].includes(row.status);
+                    const canChangeStatus = ["PENDING", "CONFIRMED", "PACKED"].includes(row.status);
+                    const converting = convertingOrderId === Number(row.id);
                     const hasFinalizedWarehouseQuantity = (
                       row.warehouse_fulfillments || []
                     ).some(
@@ -3042,11 +3074,23 @@ export default function OrdersPage() {
                                 size="sm"
                                 variant="secondary"
                                 className="h-auto min-h-9 whitespace-normal px-2 py-1.5 text-sm"
+                                disabled={converting}
                                 onClick={() => changeStatus(row.id, "CONFIRMED")}
                               >
                                 Confirm
                               </Button>
                             ) : null}
+                            {row.status === "PENDING" && row.created_by_role === "USER" && (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                className="h-auto min-h-9 whitespace-normal px-2 py-1.5 text-sm"
+                                disabled={convertingOrderId !== null}
+                                onClick={() => convertOrderToBooking(row)}
+                              >
+                                {converting ? "Converting…" : "Convert to Booking"}
+                              </Button>
+                            )}
                             {row.status === "CONFIRMED" ? (
                               <Button
                                 size="sm"
@@ -3068,6 +3112,7 @@ export default function OrdersPage() {
                                 size="sm"
                                 variant="danger"
                                 className="h-auto min-h-9 whitespace-normal px-2 py-1.5 text-sm"
+                                disabled={converting}
                                 onClick={() => openCancellation(row)}
                               >
                                 Cancel

@@ -1,5 +1,7 @@
 const { query } = require('../config/db');
 const { hasColumn, hasTable } = require('./schemaSupport');
+const { getReservedByProduct } = require('../services/stockReservationService');
+const { getBookingProductLimits } = require('../services/orderBookingService');
 const { resolveOfferAudienceUserId } = require('./offerAccountLinks');
 const {
   hasOfferCampaignSchema,
@@ -15,7 +17,6 @@ const {
   loadStockoutMonitoring,
 } = require('../services/stockoutMonitoringService');
 
-const ACTIVE_RESERVATION_STATUSES = ['PENDING', 'CONFIRMED', 'PACKED'];
 const DEFAULT_DISPLAY_QUANTITY = 450;
 
 const buildInClause = (values = []) => {
@@ -32,56 +33,11 @@ const getProductDisplayQuantity = (product) => {
   return Math.min(value, DEFAULT_DISPLAY_QUANTITY);
 };
 
-const getReservedByProduct = async (productIds = []) => {
-  if (!productIds.length) return new Map();
 
-  const supportsWarehouseDelivery = await hasColumn(
-    'order_item_warehouse_allocations',
-    'allocation_status'
-  );
-
-  const { clause: statusClause, params: statusParams } =
-    buildInClause(ACTIVE_RESERVATION_STATUSES);
-  const { clause: productClause, params: productParams } =
-    buildInClause(productIds);
-  const result = await query(
-    `SELECT oi.finished_good_id,
-            COALESCE(SUM(${
-              supportsWarehouseDelivery
-                ? `GREATEST(
-                    0,
-                    oi.qty_ordered - COALESCE(delivered_allocation.delivered_quantity, 0)
-                  )`
-                : 'oi.qty_ordered'
-            }), 0) AS reserved_qty
-     FROM order_items oi
-     JOIN orders o ON o.id = oi.order_id
-     ${
-       supportsWarehouseDelivery
-         ? `LEFT JOIN (
-              SELECT order_item_id, SUM(quantity) AS delivered_quantity
-              FROM order_item_warehouse_allocations
-              WHERE allocation_status IN ('DEDUCTED', 'OUT_OF_STOCK')
-              GROUP BY order_item_id
-            ) delivered_allocation ON delivered_allocation.order_item_id = oi.id`
-         : ''
-     }
-     WHERE o.status IN ${statusClause}
-       AND oi.finished_good_id IN ${productClause}
-     GROUP BY oi.finished_good_id`,
-    [...statusParams, ...productParams]
-  );
-
-  return new Map(
-    result.rows.map((row) => [
-      Number(row.finished_good_id),
-      Number(row.reserved_qty),
-    ])
-  );
-};
 
 const loadAvailabilityForRequest = async (req, options = {}) => {
   const offerView = options.offerView ?? req.query.offer_view === '1';
+  const bookingView = req.user.role === 'USER' && req.query.booking_view === '1';
   const [
     supportsDisplayOrder,
     supportsDisplayQuantity,
@@ -302,7 +258,7 @@ const loadAvailabilityForRequest = async (req, options = {}) => {
           [availabilityUserId, ...productIds]
         )
       : Promise.resolve({ rows: [] }),
-    getReservedByProduct(productIds),
+    getReservedByProduct(query, productIds),
     usesCustomerOfferAudience && supportsOfferCampaigns
       ? getOfferCampaignUsage(query, {
           campaignIds: products.rows.map((product) => product.offer_campaign_id),
@@ -327,7 +283,7 @@ const loadAvailabilityForRequest = async (req, options = {}) => {
            ${supportsControlledRelease ? 'LEFT JOIN product_controlled_release_pools controlled_pool ON controlled_pool.finished_good_id = upp.finished_good_id' : ''}
            LEFT JOIN orders o
              ON o.created_by = upp.user_id
-            AND o.status <> 'CANCELLED'
+            AND o.status NOT IN ('CANCELLED', 'BOOKED')
             AND ${
               supportsControlledRelease
                 ? `(
@@ -352,7 +308,7 @@ const loadAvailabilityForRequest = async (req, options = {}) => {
     shouldLoadPercentageAllocation && supportsControlledRelease
       ? query(
           `SELECT pool.finished_good_id, pool.public_quantity,
-                  COALESCE(SUM(CASE WHEN o.status <> 'CANCELLED'
+                  COALESCE(SUM(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED')
                     THEN oi.controlled_public_quantity ELSE 0 END), 0) AS public_used_quantity
            FROM product_controlled_release_pools pool
            LEFT JOIN order_items oi ON oi.finished_good_id = pool.finished_good_id
@@ -371,7 +327,7 @@ const loadAvailabilityForRequest = async (req, options = {}) => {
            FROM user_product_permissions upp
            LEFT JOIN orders o
              ON o.created_by = upp.user_id
-            AND o.status <> 'CANCELLED'
+            AND o.status NOT IN ('CANCELLED', 'BOOKED')
             AND o.created_at >= upp.allocation_started_at
            LEFT JOIN order_items oi
              ON oi.order_id = o.id
@@ -447,6 +403,13 @@ const loadAvailabilityForRequest = async (req, options = {}) => {
     ])
   );
 
+  const bookingBlocked = bookingView && productIds.length
+    ? await getBookingProductLimits({ query }, productIds, {
+        supportsAllocations: supportsPercentageAllocations,
+        supportsControlledPools: supportsAllocationScope && await hasTable('product_controlled_release_pools'),
+      })
+    : new Set();
+
   return products.rows
     .map((product) => {
       const reserved_qty = reserved.get(Number(product.id)) || 0;
@@ -461,6 +424,7 @@ const loadAvailabilityForRequest = async (req, options = {}) => {
         Number(product.offer_enabled) === 1 &&
         (!product.offer_ends_at ||
           new Date(product.offer_ends_at).getTime() >= Date.now());
+      if (bookingView && (offerIsActive || bookingBlocked.has(Number(product.id)))) return null;
       const hasPersonalOffer =
         usesCustomerOfferAudience &&
         offerIsActive &&

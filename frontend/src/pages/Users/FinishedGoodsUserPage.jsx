@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ShoppingCart,
+  Clock,
   Plus,
   Minus,
   Check,
@@ -23,6 +24,7 @@ import { useAuth } from "../../context/AuthContext";
 import { useDataRefresh } from "../../hooks/useDataRefresh";
 import { useDashboardProductRotation } from "../../hooks/useDashboardProductRotation";
 import { useProductInterestTracking } from "../../hooks/useProductInterestTracking";
+import { useReserveStock } from "../../hooks/useReserveStock";
 
 import { api, APP_BASE_URL } from "../../services/api";
 import { getCustomerVisibleStock, getRoundedCartons } from "../../utils/displayStock";
@@ -97,6 +99,7 @@ function ProductCard({
   onUpdateCartQuantity,
   onProductInterest,
   cartByProductId,
+  reserving,
   user,
 }) {
   const [selectedVariant, setSelectedVariant] = useState(
@@ -382,8 +385,9 @@ function ProductCard({
               <div className="flex items-center justify-center gap-3">
                 <button
                   type="button"
+                  disabled={reserving}
                   onClick={() => onUpdateCartQuantity(selectedVariant, cartQuantity - 1)}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-emerald-300 bg-white text-emerald-800 transition hover:bg-emerald-100"
+                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-emerald-300 bg-white text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-40"
                   aria-label="Decrease cart quantity"
                 >
                   <Minus size={16} />
@@ -396,7 +400,7 @@ function ProductCard({
                 </div>
                 <button
                   type="button"
-                  disabled={cartQuantity >= maxCartQuantity}
+                  disabled={reserving || cartQuantity >= maxCartQuantity}
                   onClick={() => onUpdateCartQuantity(selectedVariant, cartQuantity + 1)}
                   className="flex h-9 w-9 items-center justify-center rounded-lg border border-emerald-300 bg-white text-emerald-800 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-40"
                   aria-label="Increase cart quantity"
@@ -409,9 +413,9 @@ function ProductCard({
             <div className="flex justify-center">
               <button
                 onClick={() => onAddToCart(selectedVariant)}
-                disabled={isOutOfStock}
+                disabled={reserving || isOutOfStock}
                 className={`my-2 px-3 py-2 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all ${
-                  isOutOfStock
+                  reserving || isOutOfStock
                     ? "bg-gray-200 text-gray-500 cursor-not-allowed"
                     : "bg-indigo-500 text-white hover:bg-indigo-600 active:scale-95"
                 }`}
@@ -538,6 +542,7 @@ function ProductCard({
 export default function FinishedGoodsUserPage() {
   const { token, user } = useAuth();
   const navigate = useNavigate();
+  const canBook = user?.role === "USER";
   const isAdminOrderEntry = ["ADMIN", "CO_ADMIN"].includes(
     String(user?.role || "").toUpperCase()
   );
@@ -546,6 +551,7 @@ export default function FinishedGoodsUserPage() {
   const [items, setItems] = useState([]);
   const [cart, setCart] = useState([]);
   const [cartLoaded, setCartLoaded] = useState(false);
+  const { reserveStock, reserving } = useReserveStock(token, setCart);
   const savedCatalogView = useMemo(() => getSavedCatalogView(), []);
   const [sort, setSort] = useState(savedCatalogView.sort);
   const [filters, setFilters] = useState(savedCatalogView.filters);
@@ -837,19 +843,36 @@ export default function FinishedGoodsUserPage() {
       />
 
       {/* TOP BAR */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <button
-          onClick={() => navigate(reviewOrderPath)} className="bg-indigo-500 flex flex-row w-fit gap-3 py-2 px-3 text-white rounded-xl"
-          
-        >
-          <ShoppingCart size={18} />
-          <span>Cart</span>
-          {totalCartItems > 0 && (
-            <span className="relative -top-2 -right-2 bg-red-500 text-white text-xs font-bold rounded-full h-6 w-6 flex items-center justify-center">
-              {totalCartItems}
-            </span>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={reserving}
+            onClick={() => navigate(reviewOrderPath)}
+            className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-indigo-600 px-3 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+          >
+            <ShoppingCart size={18} aria-hidden="true" />
+            Cart
+            {totalCartItems > 0 && (
+              <span className="rounded-full bg-indigo-800 px-2 py-0.5 text-xs tabular-nums">{totalCartItems}</span>
+            )}
+          </button>
+          {canBook && (
+            <button
+              type="button"
+              disabled={!cart.length || reserving}
+              onClick={() => {
+                if (window.confirm("Reserve the products in your cart for 48 hours?")) reserveStock(cart);
+              }}
+              aria-describedby="catalog-booking-help"
+              className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-indigo-200 bg-white px-3 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Clock size={16} aria-hidden="true" />
+              {reserving ? "Reserving…" : "Reserve stock"}
+            </button>
           )}
-        </button>
+          {canBook && <p id="catalog-booking-help" className="w-full text-xs text-slate-600">{cart.length ? "Hold eligible products for 48 hours." : "Add products to enable reservations."}</p>}
+        </div>
 
        <div className="flex justify-between gap-2">
   <button
@@ -967,6 +990,7 @@ export default function FinishedGoodsUserPage() {
                 onUpdateCartQuantity={handleCartQuantityChange}
                 onProductInterest={trackProductInterest}
                 cartByProductId={cartByProductId}
+                reserving={reserving}
                 user={user}
               />
             ))}

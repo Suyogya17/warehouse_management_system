@@ -210,22 +210,22 @@ const getProductionOrderReport = async (req, res, next) => {
                   COALESCE(u.name, 'Unknown user') AS user_name,
                   u.email AS user_email,
                   COALESCE(u.role, 'UNKNOWN') AS user_role,
-                  COUNT(DISTINCT CASE WHEN o.status <> 'CANCELLED' THEN o.id END) AS order_count,
-                  COALESCE(SUM(CASE WHEN o.status <> 'CANCELLED' THEN oi.qty_ordered ELSE 0 END), 0) AS ordered_pairs,
+                  COUNT(DISTINCT CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.id END) AS order_count,
+                  COALESCE(SUM(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN oi.qty_ordered ELSE 0 END), 0) AS ordered_pairs,
                   ROUND(COALESCE(SUM(CASE
-                    WHEN o.status <> 'CANCELLED' AND COALESCE(${pairsPerCartonSql}, 0) > 0
+                    WHEN o.status NOT IN ('CANCELLED', 'BOOKED') AND COALESCE(${pairsPerCartonSql}, 0) > 0
                     THEN oi.qty_ordered / ${pairsPerCartonSql} ELSE 0 END), 0), 3) AS ordered_cartons,
                   COALESCE(SUM(CASE WHEN o.status = 'PENDING' THEN oi.qty_ordered ELSE 0 END), 0) AS pending_pairs,
                   COALESCE(SUM(CASE WHEN o.status = 'CONFIRMED' THEN oi.qty_ordered ELSE 0 END), 0) AS confirmed_pairs,
                   COALESCE(SUM(CASE WHEN o.status = 'PACKED' THEN oi.qty_ordered ELSE 0 END), 0) AS packed_pairs,
                   COALESCE(SUM(CASE WHEN o.status = 'DELIVERED' THEN oi.qty_ordered ELSE 0 END), 0) AS delivered_pairs,
                   COALESCE(SUM(CASE WHEN o.status = 'CANCELLED' THEN oi.qty_ordered ELSE 0 END), 0) AS cancelled_pairs,
-                  MAX(CASE WHEN o.status <> 'CANCELLED' THEN o.created_at END) AS last_order_at
+                  MAX(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.created_at END) AS last_order_at
            FROM order_items oi
            JOIN orders o ON o.id = oi.order_id
            JOIN finished_goods fg ON fg.id = oi.finished_good_id
            LEFT JOIN users u ON u.id = o.created_by
-           WHERE oi.finished_good_id IN (${placeholders})${orderPeriod.sql}
+           WHERE oi.finished_good_id IN (${placeholders}) AND o.status <> 'BOOKED'${orderPeriod.sql}
            GROUP BY o.created_by, u.name, u.email, u.role
            HAVING ordered_pairs > 0 OR cancelled_pairs > 0
            ORDER BY ordered_pairs DESC, user_name`,
@@ -242,13 +242,13 @@ const getProductionOrderReport = async (req, res, next) => {
         ),
         query(
           `SELECT oi.finished_good_id,
-                  COALESCE(SUM(CASE WHEN o.status <> 'CANCELLED' THEN oi.qty_ordered ELSE 0 END), 0) AS ordered_pairs,
+                  COALESCE(SUM(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN oi.qty_ordered ELSE 0 END), 0) AS ordered_pairs,
                   COALESCE(SUM(CASE WHEN o.status = 'CANCELLED' THEN oi.qty_ordered ELSE 0 END), 0) AS cancelled_pairs,
-                  COUNT(DISTINCT CASE WHEN o.status <> 'CANCELLED' THEN o.id END) AS order_count,
-                  COUNT(DISTINCT CASE WHEN o.status <> 'CANCELLED' THEN o.created_by END) AS user_count
+                  COUNT(DISTINCT CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.id END) AS order_count,
+                  COUNT(DISTINCT CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.created_by END) AS user_count
            FROM order_items oi
            JOIN orders o ON o.id = oi.order_id
-           WHERE oi.finished_good_id IN (${placeholders})${orderPeriod.sql}
+           WHERE oi.finished_good_id IN (${placeholders}) AND o.status <> 'BOOKED'${orderPeriod.sql}
            GROUP BY oi.finished_good_id`,
           [...productIds, ...orderPeriod.params]
         ),
@@ -300,13 +300,13 @@ const getProductionOrderReport = async (req, res, next) => {
                   ROUND(CASE
                     WHEN COALESCE(${pairsPerCartonSql}, 0) > 0
                     THEN oi.qty_ordered / ${pairsPerCartonSql} ELSE 0 END, 3) AS ordered_cartons,
-                  CASE WHEN o.status <> 'CANCELLED' THEN oi.qty_ordered ELSE 0 END AS included_ordered_pairs,
+                  CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN oi.qty_ordered ELSE 0 END AS included_ordered_pairs,
                   CASE WHEN o.status = 'CANCELLED' THEN oi.qty_ordered ELSE 0 END AS cancelled_pairs
            FROM order_items oi
            JOIN orders o ON o.id = oi.order_id
            JOIN finished_goods fg ON fg.id = oi.finished_good_id
            LEFT JOIN users u ON u.id = o.created_by
-           WHERE oi.finished_good_id IN (${placeholders})${orderPeriod.sql}
+           WHERE oi.finished_good_id IN (${placeholders}) AND o.status <> 'BOOKED'${orderPeriod.sql}
            ORDER BY o.created_at, o.id, fg.article_code, fg.color, fg.size`,
           [...productIds, ...orderPeriod.params]
         ),

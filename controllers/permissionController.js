@@ -262,7 +262,7 @@
         ${supportsControlledPool ? 'LEFT JOIN product_controlled_release_pools controlled_pool ON controlled_pool.finished_good_id = upp.finished_good_id' : ''}
         LEFT JOIN orders o
           ON o.created_by = upp.user_id
-          AND o.status <> 'CANCELLED'
+          AND o.status NOT IN ('CANCELLED', 'BOOKED')
           AND ${
             supportsAllocationScope
               ? `(
@@ -294,7 +294,7 @@
       if (supportsControlledPool && supportsControlledUsage) {
         const poolRows = await query(
           `SELECT pool.finished_good_id, pool.public_quantity,
-                  COALESCE(SUM(CASE WHEN o.status <> 'CANCELLED'
+                  COALESCE(SUM(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED')
                     THEN oi.controlled_public_quantity ELSE 0 END), 0) AS public_used_quantity
           FROM product_controlled_release_pools pool
           LEFT JOIN order_items oi ON oi.finished_good_id = pool.finished_good_id
@@ -467,7 +467,7 @@
                   ${supportsControlledUsage ? 'SUM(oi.controlled_personal_quantity)' : '0'} AS controlled_personal_quantity
           FROM order_items oi
           JOIN orders o ON o.id = oi.order_id
-          WHERE o.status <> 'CANCELLED'
+          WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
             AND o.created_at >= ?
             AND oi.finished_good_id IN (${productIds.map(() => '?').join(',')})
             ${supportsOfferSnapshots ? 'AND COALESCE(oi.ordered_from_offer, 0) = 0' : ''}
@@ -742,7 +742,7 @@
             ON pool.finished_good_id = oi.finished_good_id
             AND o.created_at >= pool.created_at
           WHERE oi.finished_good_id = ?
-            AND o.status <> 'CANCELLED'
+            AND o.status NOT IN ('CANCELLED', 'BOOKED')
           GROUP BY o.created_by`,
           [finishedGoodId]
         );
@@ -1592,7 +1592,7 @@
           LEFT JOIN users u ON u.id = o.created_by
           WHERE o.id IN (${requestedReconcileOrderIds.map(() => '?').join(',')})
             AND oi.finished_good_id = ?
-            AND o.status <> 'CANCELLED'
+            AND o.status NOT IN ('CANCELLED', 'BOOKED')
           GROUP BY o.id, o.created_by, o.status, o.created_at, u.name, u.email`,
           [...requestedReconcileOrderIds, finishedGoodId]
         );
@@ -1667,7 +1667,7 @@
         FROM orders o
         JOIN order_items oi ON oi.order_id = o.id
         WHERE oi.finished_good_id = ?
-          AND o.status <> 'CANCELLED'
+          AND o.status NOT IN ('CANCELLED', 'BOOKED')
           AND o.created_at >= ?
           ${
             supportsOfferSnapshots
@@ -1795,7 +1795,7 @@
           FROM orders o
           JOIN order_items oi ON oi.order_id = o.id
           WHERE oi.finished_good_id = ?
-            AND o.status <> 'CANCELLED'
+            AND o.status NOT IN ('CANCELLED', 'BOOKED')
             AND o.created_at < ?
             AND o.created_by IN (${targets.map(() => '?').join(',')})
             ${
@@ -1985,7 +1985,7 @@
                 ) delivered ON delivered.order_item_id = oi.id`
             : ''}
           WHERE oi.finished_good_id = ?
-            AND o.status <> 'CANCELLED'
+            AND o.status NOT IN ('CANCELLED', 'BOOKED')
             AND o.created_by IN (${targets.map(() => '?').join(',')})
           GROUP BY o.id, o.status, o.created_at, u.id, u.name, u.email
           ORDER BY o.created_at DESC, o.id DESC
@@ -2352,7 +2352,7 @@
             AND o.created_at >= pool.created_at
           WHERE oi.finished_good_id = ?
             AND o.created_by = ?
-            AND o.status <> 'CANCELLED'`,
+            AND o.status NOT IN ('CANCELLED', 'BOOKED')`,
           [finishedGoodId, sourceUserId]
         );
         sourceUsedQuantity = Number(usageResult.rows[0]?.used_quantity || 0);
@@ -2363,7 +2363,7 @@
           JOIN orders o ON o.id = oi.order_id
           WHERE oi.finished_good_id = ?
             AND o.created_by = ?
-            AND o.status <> 'CANCELLED'
+            AND o.status NOT IN ('CANCELLED', 'BOOKED')
             AND o.created_at >= ?
             ${supportsOfferSnapshots ? 'AND COALESCE(oi.ordered_from_offer, 0) = 0' : ''}`,
           [

@@ -790,6 +790,24 @@ export const api = {
 
   getOrderFilters: (token) => apiRequest("/orders/filters", {}, token),
 
+  getBookings: (token, admin = false) =>
+    apiRequest(`/order-bookings${admin ? "/admin" : ""}`, {}, token),
+  getCurrentBooking: (token) =>
+    apiRequest("/order-bookings/current", { showLoader: false }, token),
+  getBooking: (id, token) => apiRequest(`/order-bookings/${id}`, {}, token),
+  createBooking: (items, token) =>
+    apiRequest("/order-bookings", { method: "POST", body: JSON.stringify({ items }) }, token),
+  convertOrderToBooking: (orderId, token) =>
+    apiRequest(`/order-bookings/from-order/${orderId}`, { method: "POST" }, token),
+  updateBooking: (id, version, items, token) =>
+    apiRequest(`/order-bookings/${id}`, { method: "PUT", body: JSON.stringify({ booking_version: version, items }) }, token),
+  cancelBooking: (id, token) =>
+    apiRequest(`/order-bookings/${id}/cancel`, { method: "POST" }, token),
+  requestBookingExtension: (id, reason, token) =>
+    apiRequest(`/order-bookings/${id}/extension`, { method: "POST", body: JSON.stringify({ reason }) }, token),
+  decideBookingExtension: (id, decision, token) =>
+    apiRequest(`/order-bookings/${id}/extension`, { method: "PATCH", body: JSON.stringify({ decision }) }, token),
+
   getOrderOverview: (token, options = {}) => {
     const query = buildQueryString(options);
     return apiRequest(`/orders/overview${query ? `?${query}` : ""}`, {}, token);

@@ -77,7 +77,7 @@ const splitParentDealerAllocations = async ({
        }
        LEFT JOIN orders o
          ON o.created_by = upp.user_id
-        AND o.status <> 'CANCELLED'
+        AND o.status NOT IN ('CANCELLED', 'BOOKED')
         AND (
           (${
             supportsAllocationScope

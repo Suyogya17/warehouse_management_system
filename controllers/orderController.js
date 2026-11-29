@@ -40,6 +40,8 @@ const getPaginationMeta =
     total_pages: Math.max(1, Math.ceil(Number(total || 0) / pageSize)),
   }));
 const { loadAvailabilityForRequest } = require('../utils/catalogueAvailability');
+const { ACTIVE_RESERVATION_STATUSES, getReservedByProduct } = require('../services/stockReservationService');
+const bookingService = require('../services/orderBookingService');
 const {
   hasOfferCampaignSchema,
   getOfferCampaignUsage,
@@ -54,7 +56,6 @@ const {
   resolveWarehousePrintGroup,
 } = require('../utils/warehousePrintGroups');
 
-const ACTIVE_RESERVATION_STATUSES = ['PENDING', 'CONFIRMED', 'PACKED'];
 const ALL_STATUSES = [...ACTIVE_RESERVATION_STATUSES, 'DELIVERED', 'CANCELLED'];
 const CANCELLATION_CODES = new Set([
   'DUPLICATE_ORDER',
@@ -202,7 +203,7 @@ const findRecentExactDuplicateOrders = async (
             u.name AS created_by_name
      FROM orders o
      LEFT JOIN users u ON u.id = o.created_by
-     WHERE o.status <> 'CANCELLED'
+     WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
        AND o.created_at >= ?
        AND (
          o.created_by = ?
@@ -458,47 +459,7 @@ const getDeliveryNoteReclaimDecision = async (client, order) => {
   return { reclaim: true, reason: 'Latest unused delivery note reclaimed.' };
 };
 
-// ─── RESERVED STOCK ───────────────────────────────
-const getReservedByProduct = async (executor, productIds = []) => {
-  if (!productIds.length) return new Map();
 
-  const supportsWarehouseDelivery = await hasColumn(
-    'order_item_warehouse_allocations',
-    'allocation_status'
-  );
-
-  const { clause: statusClause, params: statusParams } =
-    buildInClause(ACTIVE_RESERVATION_STATUSES);
-  const { clause: productClause, params: productParams } =
-    buildInClause(productIds);
-
-  const result = await executor(
-    `SELECT oi.finished_good_id,
-            COALESCE(SUM(${
-              supportsWarehouseDelivery
-                ? `GREATEST(
-                    0,
-                    oi.qty_ordered - COALESCE((
-                      SELECT SUM(delivered_allocation.quantity)
-                      FROM order_item_warehouse_allocations delivered_allocation
-                      WHERE delivered_allocation.order_item_id = oi.id
-                        AND delivered_allocation.allocation_status IN ('DEDUCTED', 'OUT_OF_STOCK')
-                    ), 0)
-                  )`
-                : 'oi.qty_ordered'
-            }), 0) AS reserved_qty
-     FROM order_items oi
-     JOIN orders o ON o.id = oi.order_id
-     WHERE o.status IN ${statusClause}
-       AND oi.finished_good_id IN ${productClause}
-     GROUP BY oi.finished_good_id`,
-    [...statusParams, ...productParams]
-  );
-
-  return new Map(
-    result.rows.map((r) => [Number(r.finished_good_id), Number(r.reserved_qty)])
-  );
-};
 
 const getWarehouseAllocationCapabilities = async () => {
   const [
@@ -1631,6 +1592,7 @@ const getAll = async (req, res, next) => {
       supportsNClassification,
       supportsDeliveryNotePrintedAt,
       supportsDeliveryNotePrintCount,
+      supportsBookingSource,
     ] =
       await Promise.all([
         hasColumn('orders', 'cancellation_code'),
@@ -1649,6 +1611,7 @@ const getAll = async (req, res, next) => {
         hasColumn('finished_goods', 'n_classification'),
         hasColumn('orders', 'delivery_note_printed_at'),
         hasColumn('orders', 'delivery_note_print_count'),
+        hasColumn('order_bookings', 'source_order_id'),
       ]);
     const params = [];
     const conditions = [];
@@ -1686,7 +1649,7 @@ const getAll = async (req, res, next) => {
     }
 
     const requestedStatus = String(req.query.status || '').trim().toUpperCase();
-    if (ALL_STATUSES.includes(requestedStatus)) {
+    if (ALL_STATUSES.includes(requestedStatus) || requestedStatus === 'BOOKED') {
       conditions.push('o.status = ?');
       params.push(requestedStatus);
     }
@@ -1845,6 +1808,7 @@ const getAll = async (req, res, next) => {
               },
               o.stock_deducted,
               o.delivery_note_number,
+              ${supportsBookingSource ? '(SELECT b.id FROM order_bookings b WHERE b.source_order_id = o.id) AS stock_booking_id' : 'NULL AS stock_booking_id'},
               o.confirmed_by,
               o.confirmed_at,
               o.packed_by,
@@ -1854,6 +1818,7 @@ const getAll = async (req, res, next) => {
               ${supportsDeliveryNotePrintedAt ? 'o.delivery_note_printed_at' : 'NULL AS delivery_note_printed_at'},
               ${supportsDeliveryNotePrintCount ? 'o.delivery_note_print_count' : '0 AS delivery_note_print_count'},
               u_created.name AS created_by_name,
+              u_created.role AS created_by_role,
               u_created.email AS created_by_email,
               ${
                 supportsParentDealer
@@ -2495,7 +2460,7 @@ const getOverview = async (req, res, next) => {
        LEFT JOIN orders order_row ON order_row.id = ${entityIdExpr}
        WHERE LOWER(COALESCE(${moduleExpr}, '')) IN ('order', 'orders')
          AND UPPER(COALESCE(${actionExpr}, '')) IN (
-           'CONFIRMED', 'PACKED', 'DELIVERED', 'CANCELLED', 'UPDATE'
+           'CONFIRMED', 'PACKED', 'DELIVERED', 'CANCELLED', 'ORDER_CONVERTED_TO_BOOKING', 'UPDATE'
          )
          ${transitionWhere}
        ORDER BY al.created_at DESC, al.id DESC
@@ -2508,6 +2473,7 @@ const getOverview = async (req, res, next) => {
       PACKED: ['CONFIRMED', 'PACKED'],
       DELIVERED: ['PACKED', 'DELIVERED'],
       CANCELLED: [null, 'CANCELLED'],
+      ORDER_CONVERTED_TO_BOOKING: ['PENDING', 'BOOKED'],
     };
     const recentTransitions = recentRows.rows
       .map((row) => {
@@ -2724,16 +2690,17 @@ const getOfferVsRegularReport = async (req, res, next) => {
               dealer.name AS dealer_name,
               dealer.email AS dealer_email,
               COALESCE(item.ordered_from_offer, 0) AS is_offer,
-              COALESCE(SUM(CASE WHEN orders.status <> 'CANCELLED' THEN item.qty_ordered ELSE 0 END), 0) AS ordered_pairs,
+              COALESCE(SUM(CASE WHEN orders.status NOT IN ('CANCELLED', 'BOOKED') THEN item.qty_ordered ELSE 0 END), 0) AS ordered_pairs,
               COALESCE(SUM(CASE WHEN orders.status = 'CANCELLED' THEN item.qty_ordered ELSE 0 END), 0) AS cancelled_pairs,
-              COUNT(DISTINCT CASE WHEN orders.status <> 'CANCELLED' THEN orders.id END) AS order_count,
-              COUNT(DISTINCT CASE WHEN orders.status <> 'CANCELLED' THEN orders.created_by END) AS dealer_count
+              COUNT(DISTINCT CASE WHEN orders.status NOT IN ('CANCELLED', 'BOOKED') THEN orders.id END) AS order_count,
+              COUNT(DISTINCT CASE WHEN orders.status NOT IN ('CANCELLED', 'BOOKED') THEN orders.created_by END) AS dealer_count
        FROM order_items item
        JOIN orders ON orders.id = item.order_id
        JOIN finished_goods product ON product.id = item.finished_good_id
        LEFT JOIN users dealer ON dealer.id = orders.created_by
        WHERE orders.created_at >= ?
          AND orders.created_at < DATE_ADD(?, INTERVAL 1 DAY)
+         AND orders.status <> 'BOOKED'
        GROUP BY product.id, product.name, product.article_code,
                 product.sole_code, product.color, product.size, product.unit,
                 product.inner_boxes_per_outer_box,
@@ -2758,7 +2725,7 @@ const getOfferVsRegularReport = async (req, res, next) => {
              ON allocation.order_item_id = item.id
            WHERE orders.created_at >= ?
              AND orders.created_at < DATE_ADD(?, INTERVAL 1 DAY)
-             AND orders.status <> 'CANCELLED'
+             AND orders.status NOT IN ('CANCELLED', 'BOOKED')
            GROUP BY item.finished_good_id, orders.created_by,
                     dealer.name, dealer.email,
                     COALESCE(item.ordered_from_offer, 0)`,
@@ -2880,6 +2847,7 @@ const getOfferVsRegularReport = async (req, res, next) => {
        }
        WHERE orders.created_at >= ?
          AND orders.created_at < DATE_ADD(?, INTERVAL 1 DAY)
+         AND orders.status <> 'BOOKED'
        ORDER BY orders.created_at, orders.id, product.article_code,
                 product.color, item.id`,
       [dateFrom, dateTo]
@@ -3130,10 +3098,17 @@ const getOfferVsRegularReport = async (req, res, next) => {
 };
 
 // ─── CREATE ORDER ─────────────────────────────────
-const create = async (req, res, next) => {
-  const client = await getClient();
+const create = async (req, res, next, bookingMode = null) => {
+  let client;
 
   try {
+    client = await getClient();
+    const execute = client.query;
+    const checkColumn = (table, column) => hasColumn(table, column, execute);
+    const checkTable = (table) => hasTable(table, execute);
+    // Re-read availability after acquiring product locks. An earlier duplicate
+    // or permission query must not pin this transaction to an old snapshot.
+    await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
     await client.query('START TRANSACTION');
 
     const {
@@ -3145,9 +3120,41 @@ const create = async (req, res, next) => {
       customer_address,
     } = req.body;
 
-    const items = normalizeItems(req.body.items);
+    const conversionId = bookingMode ? null : req.body.booking_id;
+    if (!bookingMode && req.user.role === 'USER') {
+      // Match booking creation's user-before-product lock order, including the order's user foreign key.
+      await client.query('SELECT id FROM users WHERE id = ? LOCK IN SHARE MODE', [req.user.id]);
+    }
+    let booking;
+    let items;
+    let priorQuantities = new Map();
+    if (bookingMode || conversionId != null) {
+      if (req.user.role !== 'USER') throw bookingService.bookingError(403, 'Only customer accounts can use bookings.');
+      await bookingService.requireBookingSchema(execute);
+      if (bookingMode === 'create') {
+        await bookingService.lockBookingCustomer(client, req.user.id);
+        await bookingService.requireNoActiveBooking(client, req.user.id);
+      } else {
+        const version = Number(req.body.booking_version);
+        if (!Number.isSafeInteger(version) || version < 1) {
+          throw bookingService.bookingError(400, 'Open the latest version of this booking first.');
+        }
+        booking = await bookingService.lockOwnedBooking(client, conversionId ?? req.params.id, req.user.id, version);
+        if (booking.status === 'CONVERTED') {
+          if (bookingMode) throw bookingService.bookingError(409, 'This booking already became an order.');
+          if (!booking.converted_order_id) throw bookingService.bookingError(409, 'This booking was already used.');
+          await client.query('COMMIT');
+          return res.status(200).json({ success: true, data: { id: booking.converted_order_id } });
+        }
+        const existingItems = await bookingService.getBookingItems(client, booking.id);
+        priorQuantities = new Map(existingItems.map((item) => [item.finished_good_id, item.qty_ordered]));
+        if (!bookingMode) items = existingItems;
+      }
+    }
+    if (bookingMode) items = bookingService.normalizeBookingItems(req.body.items);
+    else if (!items) items = normalizeItems(req.body.items);
 
-    if (!customer_name || !items.length) {
+    if ((!bookingMode && !customer_name) || !items.length) {
       await client.query('ROLLBACK');
       return res.status(400).json({
         success: false,
@@ -3158,7 +3165,7 @@ const create = async (req, res, next) => {
     const duplicateConfirmed =
       req.body.confirm_duplicate === true ||
       String(req.body.confirm_duplicate || '').toLowerCase() === 'true';
-    if (!duplicateConfirmed) {
+    if (!bookingMode && !duplicateConfirmed) {
       const duplicates = await findRecentExactDuplicateOrders(client, {
         createdBy: req.user.id,
         customerName: customer_name,
@@ -3181,68 +3188,68 @@ const create = async (req, res, next) => {
     const productIds = [...new Set(items.map((i) => i.finished_good_id))];
     const { clause, params } = buildInClause(productIds);
 
-    const supportsDisplayQuantity = await hasColumn('finished_goods', 'display_quantity');
-    const supportsOfferAudience = await hasColumn('finished_goods', 'offer_all_users');
-    const supportsOfferUsers = await hasTable('finished_good_offer_users');
+    const supportsDisplayQuantity = await checkColumn('finished_goods', 'display_quantity');
+    const supportsOfferAudience = await checkColumn('finished_goods', 'offer_all_users');
+    const supportsOfferUsers = await checkTable('finished_good_offer_users');
     const supportsOfferUserQuantity = supportsOfferUsers
-      ? await hasColumn('finished_good_offer_users', 'display_quantity')
+      ? await checkColumn('finished_good_offer_users', 'display_quantity')
       : false;
     const supportsOfferUserPercentage = supportsOfferUsers
-      ? await hasColumn('finished_good_offer_users', 'display_percentage')
+      ? await checkColumn('finished_good_offer_users', 'display_percentage')
       : false;
-    const supportsOfferOrderSnapshots = await hasColumn('order_items', 'ordered_from_offer');
-    const supportsOfferCampaigns = await hasOfferCampaignSchema();
-    const supportsRegularPriceMarkup = await hasColumn(
+    const supportsOfferOrderSnapshots = await checkColumn('order_items', 'ordered_from_offer');
+    const supportsOfferCampaigns = await hasOfferCampaignSchema(execute);
+    const supportsRegularPriceMarkup = await checkColumn(
       'users',
       'regular_price_markup'
     );
-    const supportsPercentageProductMarkup = await hasColumn(
+    const supportsPercentageProductMarkup = await checkColumn(
       'users',
       'percentage_product_markup'
     );
-    const supportsNonCommissionProductMarkup = await hasColumn(
+    const supportsNonCommissionProductMarkup = await checkColumn(
       'users',
       'non_commission_product_markup'
     );
-    const supportsCommissionFlag = await hasColumn(
+    const supportsCommissionFlag = await checkColumn(
       'finished_goods',
       'is_commission'
     );
-    const supportsExchangeRate = await hasColumn(
+    const supportsExchangeRate = await checkColumn(
       'users',
       'exchange_rate'
     );
-    const supportsUnitPriceSnapshot = await hasColumn(
+    const supportsUnitPriceSnapshot = await checkColumn(
       'order_items',
       'unit_price_snapshot'
     );
-    const supportsPriceCurrencySnapshot = await hasColumn(
+    const supportsPriceCurrencySnapshot = await checkColumn(
       'order_items',
       'price_currency_snapshot'
     );
-    const supportsIndiaPrice = await hasColumn(
+    const supportsIndiaPrice = await checkColumn(
       'finished_goods',
       'india_price'
     );
-    const supportsOfferPriceAdjustments = await hasTable(
+    const supportsOfferPriceAdjustments = await checkTable(
       'user_series_offer_price_adjustments'
     );
-    const supportsPercentageAllocations = await hasColumn(
+    const supportsPercentageAllocations = await checkColumn(
       'user_product_permissions',
       'allocation_quantity'
     );
     const supportsAllocationScope = supportsPercentageAllocations
-      ? await hasColumn('user_product_permissions', 'allocation_scope')
+      ? await checkColumn('user_product_permissions', 'allocation_scope')
       : false;
     const supportsAllocationPublication =
       supportsPercentageAllocations &&
-      (await hasColumn('finished_goods', 'allocation_publication_status')) &&
-      (await hasColumn('finished_goods', 'allocation_publish_at'));
+      (await checkColumn('finished_goods', 'allocation_publication_status')) &&
+      (await checkColumn('finished_goods', 'allocation_publish_at'));
     const supportsControlledRelease =
       supportsAllocationScope &&
-      (await hasTable('product_controlled_release_pools')) &&
-      (await hasColumn('order_items', 'controlled_personal_quantity')) &&
-      (await hasColumn('order_items', 'controlled_public_quantity'));
+      (await checkTable('product_controlled_release_pools')) &&
+      (await checkColumn('order_items', 'controlled_personal_quantity')) &&
+      (await checkColumn('order_items', 'controlled_public_quantity'));
 
     const canOrderHiddenProducts = ['ADMIN', 'CO_ADMIN'].includes(
       String(req.user.role || '').toUpperCase()
@@ -3401,7 +3408,7 @@ const create = async (req, res, next) => {
       );
     }
 
-    productSql += ' FOR UPDATE';
+    productSql += ' ORDER BY id FOR UPDATE';
     const products = await client.query(productSql, productParams);
 
     if (products.rows.length !== productIds.length) {
@@ -3520,7 +3527,7 @@ const create = async (req, res, next) => {
          ${supportsControlledRelease ? 'LEFT JOIN product_controlled_release_pools controlled_pool ON controlled_pool.finished_good_id = upp.finished_good_id' : ''}
          LEFT JOIN orders o
            ON o.created_by = upp.user_id
-          AND o.status <> 'CANCELLED'
+          AND o.status NOT IN ('CANCELLED', 'BOOKED')
           AND ${
             supportsControlledRelease
               ? `(
@@ -3570,7 +3577,7 @@ const create = async (req, res, next) => {
          FROM user_product_permissions upp
          LEFT JOIN orders o
            ON o.created_by = upp.user_id
-          AND o.status <> 'CANCELLED'
+          AND o.status NOT IN ('CANCELLED', 'BOOKED')
           AND o.created_at >= upp.allocation_started_at
          LEFT JOIN order_items oi
            ON oi.order_id = o.id
@@ -3641,7 +3648,7 @@ const create = async (req, res, next) => {
          JOIN product_controlled_release_pools pool
            ON pool.finished_good_id = oi.finished_good_id
           AND o.created_at >= pool.created_at
-         WHERE o.status <> 'CANCELLED'
+         WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
            AND oi.finished_good_id IN ${clause}
          GROUP BY oi.finished_good_id`,
         [req.user.id, ...params]
@@ -3667,7 +3674,8 @@ const create = async (req, res, next) => {
 
     const reserved = await getReservedByProduct(
       (sql, params) => client.query(sql, params),
-      productIds
+      productIds,
+      { excludeBookingId: booking?.id }
     );
 
     const requested = new Map();
@@ -3676,6 +3684,49 @@ const create = async (req, res, next) => {
         i.finished_good_id,
         (requested.get(i.finished_good_id) || 0) + i.qty_ordered
       );
+    }
+
+    if (bookingMode) {
+      const allocatedProducts = await bookingService.getBookingProductLimits(client, productIds, {
+        supportsAllocations: supportsPercentageAllocations,
+        supportsControlledPools: supportsAllocationScope && await checkTable('product_controlled_release_pools'),
+      });
+      const increasedLines = [...requested].filter(([id, qty]) => qty > (priorQuantities.get(id) || 0));
+      const blockedItems = [];
+      for (const [id] of increasedLines) {
+        const product = productMap.get(id);
+        const activeOffer = isActiveOfferProduct(product);
+        const visibleOffer = activeOffer && (!supportsOfferUsers || Number(product.offer_all_users) === 1 || userOfferTargets.has(Number(id)));
+        if (activeOffer || allocatedProducts.has(id)) {
+          const reason = visibleOffer ? 'ACTIVE_OFFER' : allocatedProducts.has(id) ? 'DEALER_ALLOCATION' : 'DIRECT_ORDER_ONLY';
+          const detail = {
+            ACTIVE_OFFER: 'is on an active offer',
+            DEALER_ALLOCATION: 'is subject to dealer allocation',
+            DIRECT_ORDER_ONLY: 'is available for direct checkout',
+          }[reason];
+          blockedItems.push({
+            finished_good_id: id,
+            product_name: product.name,
+            reason,
+            message: `${product.name} ${detail}.`,
+          });
+        }
+      }
+      if (blockedItems.length) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          success: false,
+          code: 'PRODUCT_NOT_BOOKABLE',
+          message: blockedItems.length === 1
+            ? `${blockedItems[0].message} Place an order for this product directly.`
+            : 'Some products in this selection require direct checkout.',
+          blocked_items: blockedItems,
+        });
+      }
+
+      for (const [id, qty] of increasedLines) {
+        bookingService.requireBookingQuantity(productMap.get(id), qty);
+      }
     }
 
     const activeOfferProducts =
@@ -3717,6 +3768,7 @@ const create = async (req, res, next) => {
     const shortages = [];
     const controlledSplitByProduct = new Map();
     for (const [id, qty] of requested.entries()) {
+      if (bookingMode && qty <= (priorQuantities.get(id) || 0)) continue;
       const p = productMap.get(id);
       const physicalStock = Number(p.quantity ?? 0);
       const reservedQty = reserved.get(id) || 0;
@@ -3806,6 +3858,24 @@ const create = async (req, res, next) => {
       });
     }
 
+    if (bookingMode) {
+      const bookingId = await bookingService.saveBooking(client, { userId: req.user.id, items, priorBooking: booking });
+      await client.query('COMMIT');
+      client.release();
+      client = null;
+      clearCache();
+      await auditLog({
+        ...getActor(req),
+        actionType: booking ? 'UPDATE' : 'CREATE',
+        module: 'bookings',
+        entity_type: 'order_booking',
+        entity_id: bookingId,
+        description: booking ? 'Updated a stock booking' : 'Reserved stock for 48 hours',
+        metadata: { items },
+      });
+      return res.status(booking ? 200 : 201).json({ success: true, data: { id: bookingId } });
+    }
+
     const offerSnapshotByProduct = new Map();
     if (req.user.role === 'USER') {
       products.rows.forEach((product) => {
@@ -3832,6 +3902,7 @@ const create = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Offer purchase tracking requires sql/add-offer-order-snapshots.sql.' });
     }
 
+    const orderedAt = new Date();
     const orderInsert = await appendFiscalInsertFields(
       'orders',
       ['customer_name', 'customer_phone', 'notes', 'pan_number', 'transport_name', 'customer_address', 'created_by'],
@@ -3843,7 +3914,9 @@ const create = async (req, res, next) => {
         transport_name || null,
         customer_address || null,
         req.user.id,
-      ]
+      ],
+      orderedAt,
+      execute
     );
     const orderRes = await client.query(
       `INSERT INTO orders (${orderInsert.columns.join(', ')})
@@ -3907,7 +3980,9 @@ const create = async (req, res, next) => {
       const orderItemInsert = await appendFiscalInsertFields(
         'order_items',
         orderItemColumns,
-        orderItemValues
+        orderItemValues,
+        orderedAt,
+        execute
       );
       await client.query(
         `INSERT INTO order_items (${orderItemInsert.columns.join(', ')})
@@ -3916,7 +3991,10 @@ const create = async (req, res, next) => {
       );
     }
 
+    if (booking) await bookingService.convertBooking(client, booking.id, orderId);
     await client.query('COMMIT');
+    client.release();
+    client = null;
     clearCache();
 
     await auditLog({
@@ -3929,6 +4007,7 @@ const create = async (req, res, next) => {
       description: `Placed order #${orderId} for ${customer_name}`,
       metadata: {
         order_number: orderId,
+        booking_id: booking?.id ?? null,
         customer_name,
         status: 'PENDING',
         items: items.map((item) => ({
@@ -3943,17 +4022,18 @@ const create = async (req, res, next) => {
     return res.status(201).json({ success: true, data: { id: orderId } });
 
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (client) await client.query('ROLLBACK').catch(() => {});
     if (err.statusCode) {
       return res.status(err.statusCode).json({
         success: false,
         message: err.message,
+        ...(err.code ? { code: err.code } : {}),
         ...(err.shortage ? { shortages: [err.shortage] } : {}),
       });
     }
     next(err);
   } finally {
-    client.release();
+    client?.release();
   }
 };
 
@@ -3987,6 +4067,7 @@ const correctItems = async (req, res, next) => {
       });
     }
 
+    await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
     await client.query('START TRANSACTION');
     const reason = String(req.body.reason || '').trim();
     if (!reason || !requestedRows.length) {
@@ -4025,7 +4106,7 @@ const correctItems = async (req, res, next) => {
     const productsResult = await client.query(
       `SELECT id, name, article_code, color, quantity, price, inner_boxes_per_outer_box,
               ${supportsCommissionFlag ? 'is_commission' : '0 AS is_commission'}
-       FROM finished_goods WHERE id IN ${clause} FOR UPDATE`,
+       FROM finished_goods WHERE id IN ${clause} ORDER BY id FOR UPDATE`,
       params
     );
     if (productsResult.rows.length !== productIds.length) {
@@ -4159,7 +4240,7 @@ const correctItems = async (req, res, next) => {
            JOIN product_controlled_release_pools pool
              ON pool.finished_good_id = oi.finished_good_id
             AND o.created_at >= pool.created_at
-           WHERE o.status <> 'CANCELLED'
+           WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
              AND o.id <> ?
              AND oi.finished_good_id IN ${clause}
            GROUP BY oi.finished_good_id`,
@@ -4417,7 +4498,7 @@ const updateStatus = async (req, res, next) => {
     );
     let statusWarehouseDeliveryNotes = [];
 
-    if (['DELIVERED', 'CANCELLED'].includes(order.status)) {
+    if (['DELIVERED', 'CANCELLED', 'BOOKED'].includes(order.status)) {
       await client.query('ROLLBACK');
       return res.status(400).json({
         success: false,
@@ -5204,6 +5285,7 @@ const correctPackedWarehouseItems = async (req, res, next) => {
       });
     }
 
+    await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
     await client.query('START TRANSACTION');
 
     const orderId = Number(req.params.id);
@@ -5256,6 +5338,7 @@ const correctPackedWarehouseItems = async (req, res, next) => {
               goods.article_code,
               goods.color,
               goods.inner_boxes_per_outer_box,
+              goods.quantity AS physical_stock,
               COALESCE(stock.quantity, 0) AS warehouse_stock
        FROM order_item_warehouse_allocations allocation
        JOIN order_items item ON item.id = allocation.order_item_id
@@ -5403,10 +5486,13 @@ const correctPackedWarehouseItems = async (req, res, next) => {
       const productId = Number(row.finished_good_id);
       const summary = correctedByProduct.get(productId) || {
         requested: 0,
+        previous: 0,
+        physicalStock: Number(row.physical_stock || 0),
         warehouseStock: Number(row.warehouse_stock || 0),
         productName: row.product_name,
       };
       summary.requested += row.corrected_quantity;
+      summary.previous += row.old_quantity;
       correctedByProduct.set(productId, summary);
     }
     for (const [productId, summary] of correctedByProduct.entries()) {
@@ -5420,6 +5506,20 @@ const correctPackedWarehouseItems = async (req, res, next) => {
         return res.status(422).json({
           success: false,
           message: `Insufficient unreserved stock in this warehouse for ${summary.productName}. Requested ${summary.requested} pairs; ${availableQuantity} pairs are available.`,
+        });
+      }
+    }
+
+    // The allocation query already locks these finished goods against checkout.
+    const increasedProducts = [...correctedByProduct].filter(([, summary]) => summary.requested > summary.previous);
+    const reserved = await getReservedByProduct(client.query, increasedProducts.map(([id]) => id));
+    for (const [id, summary] of increasedProducts) {
+      const available = Math.max(0, summary.physicalStock - (reserved.get(id) || 0));
+      if (summary.requested - summary.previous > available + 0.001) {
+        await client.query('ROLLBACK');
+        return res.status(422).json({
+          success: false,
+          message: `Only ${available} additional pairs of ${summary.productName} are unreserved across all warehouses.`,
         });
       }
     }
@@ -5663,6 +5763,7 @@ const restoreCancelledOrder = async (req, res, next) => {
       });
     }
 
+    await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
     await client.query('START TRANSACTION');
 
     const reason = String(req.body.reason || '').trim();
@@ -5724,6 +5825,29 @@ const restoreCancelledOrder = async (req, res, next) => {
           message:
             'This order has finalized warehouse quantities and cannot be restored from cancellation.',
         });
+      }
+    }
+
+    const lines = await client.query(
+      'SELECT finished_good_id, SUM(qty_ordered) AS qty FROM order_items WHERE order_id = ? GROUP BY finished_good_id',
+      [order.id]
+    );
+    if (lines.length) {
+      const ids = lines.map((line) => Number(line.finished_good_id));
+      const { clause, params } = buildInClause(ids);
+      const products = await client.query(
+        `SELECT id, name, quantity FROM finished_goods WHERE id IN ${clause} ORDER BY id FOR UPDATE`,
+        params
+      );
+      const productById = new Map(products.map((product) => [Number(product.id), product]));
+      const reserved = await getReservedByProduct(client.query, ids);
+      const unavailable = lines.find((line) => {
+        const id = Number(line.finished_good_id);
+        return Number(line.qty) > Number(productById.get(id)?.quantity || 0) - (reserved.get(id) || 0);
+      });
+      if (unavailable) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ success: false, message: 'Cannot restore this order. There is not enough unreserved stock.' });
       }
     }
 

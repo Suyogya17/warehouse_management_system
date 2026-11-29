@@ -31,6 +31,30 @@ const normalizeNumber = (value) => {
   return Number.isFinite(number) ? Math.max(0, number) : 0;
 };
 
+const packingWeightColumns = ['weight_per_carton_kg', 'total_weight_kg'];
+
+const normalizePackingWeight = (value) => {
+  if (value == null || value === '') return null;
+  const weight = Number(value);
+  if (typeof value !== 'boolean' && Number.isFinite(weight) && weight >= 0 && weight <= 999999999.999) {
+    return weight;
+  }
+  const error = new Error('Packing weights must be valid non-negative kilograms.');
+  error.statusCode = 400;
+  throw error;
+};
+
+const getPackingWeightSupport = async (items) => {
+  const columns = packingWeightColumns.filter((column) => items.some((item) => item[column] !== null));
+  const available = await Promise.all(columns.map((column) => hasColumn('import_order_items', column)));
+  if (available.includes(false)) {
+    const error = new Error('Run migration 0004_import_packing_weights.sql before saving packing weights.');
+    error.statusCode = 409;
+    throw error;
+  }
+  return Object.fromEntries(columns.map((column) => [column, true]));
+};
+
 const normalizeBoolean = (value, fallback = 0) => {
   if (value === undefined || value === null || value === '') return fallback ? 1 : 0;
   return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase()) || Number(value) === 1 ? 1 : 0;
@@ -110,6 +134,8 @@ const normalizeOrderPayload = async (body = {}) => {
       unit_price: normalizeNumber(item.unit_price),
       price_currency: String(item.price_currency || 'RMB').trim().toUpperCase() || 'RMB',
       creditor: String(item.creditor || '').trim() || null,
+      weight_per_carton_kg: normalizePackingWeight(item.weight_per_carton_kg),
+      total_weight_kg: normalizePackingWeight(item.total_weight_kg),
       received_qty: normalizeNumber(item.received_qty),
       damaged_qty: normalizeNumber(item.damaged_qty),
       short_qty: normalizeNumber(item.short_qty),
@@ -456,6 +482,13 @@ const insertImportOrderItem = async (client, importOrderId, item, supportedItemC
     values.push(item.creditor);
   }
 
+  for (const column of packingWeightColumns) {
+    if (supportedItemColumns[column]) {
+      columns.push(column);
+      values.push(item[column]);
+    }
+  }
+
   columns.push('received_qty', 'damaged_qty', 'short_qty', 'notes');
   values.push(item.received_qty, item.damaged_qty, item.short_qty, item.notes);
 
@@ -485,6 +518,7 @@ const create = async (req, res, next) => {
       unit_price: await hasColumn('import_order_items', 'unit_price'),
       price_currency: await hasColumn('import_order_items', 'price_currency'),
       creditor: await hasColumn('import_order_items', 'creditor'),
+      ...await getPackingWeightSupport(payload.items),
     };
 
     await client.query('START TRANSACTION');
@@ -611,6 +645,7 @@ const update = async (req, res, next) => {
       unit_price: await hasColumn('import_order_items', 'unit_price'),
       price_currency: await hasColumn('import_order_items', 'price_currency'),
       creditor: await hasColumn('import_order_items', 'creditor'),
+      ...await getPackingWeightSupport(payload.items),
     };
 
     await client.query('START TRANSACTION');

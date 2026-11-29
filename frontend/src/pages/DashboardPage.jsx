@@ -1915,7 +1915,7 @@ export default function DashboardPage() {
             <StatCard label="Finished Goods Stock In Pairs" value={formatNumber(finishedTotal)} tone="calm"    icon="finishedGoods" />
             <StatCard label="Production Runs"               value={formatNumber(state.production.length)} tone="default" icon="production" />
             <StatCard label="Active Orders"
-              value={formatNumber(state.orders.filter((o) => !["DELIVERED", "CANCELLED"].includes(o.status)).length)}
+              value={formatNumber(state.orders.filter((o) => ["PENDING", "CONFIRMED", "PACKED"].includes(o.status)).length)}
               tone="alert" icon="orders"
             />
             {canViewOnHold && (

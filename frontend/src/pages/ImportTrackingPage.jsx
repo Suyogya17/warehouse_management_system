@@ -1,10 +1,8 @@
-import * as XLSX from "xlsx";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, ChevronDown, FileSpreadsheet, LayoutGrid, List, PackageCheck, Search, Upload } from "lucide-react";
 import Button from "../components/Button";
 import { Field, SelectInput, TextInput } from "../components/Field";
-import PageHeader from "../components/PageHeader";
 import SectionCard from "../components/SectionCard";
-import StatCard from "../components/StatCard";
 import StatusBadge from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
@@ -52,9 +50,9 @@ const statusTone = {
 
 const emptySlip = {
   order_number: "",
+  sender_name: "",
   supplier_name: "",
   supplier_country: "",
-  sender_name: "",
   agent_name: "",
   shipping_method: "Sea",
   transport_company: "",
@@ -87,11 +85,14 @@ const createSlipItem = (item = {}) => ({
   category: item.category || "",
   color: item.color || "",
   size: item.size || "",
-  unit: item.unit || "pcs",
-  carton_qty: item.carton_qty || "",
-  qty_per_carton: item.qty_per_carton || "",
-  ordered_qty: item.ordered_qty || "",
-  unit_price: item.unit_price || "",
+  unit: item.unit ?? "pcs",
+  carton_qty: item.carton_qty ?? "",
+  qty_per_carton: item.qty_per_carton ?? "",
+  ordered_qty: item.ordered_qty ?? "",
+  unit_price: item.unit_price ?? "",
+  weight_per_carton_kg: item.weight_per_carton_kg ?? "",
+  total_weight_kg: item.total_weight_kg ?? "",
+  source_row: item.source_row ?? null,
   price_currency: item.price_currency || "RMB",
   creditor: item.creditor || "",
   received_qty: Number(item.received_qty || 0),
@@ -108,8 +109,37 @@ const decimalNumberValue = (value) => {
   return rest.length ? `${first}.${rest.join("")}` : first;
 };
 const formatMoney = (amount, currency = "RMB") => `${currency || "RMB"} ${formatNumber(amount)}`;
+const optionalNumber = (value) => value === "" || value == null ? null : Number(value);
+const formatWeight = (value) => value == null || value === "" ? "—" : `${formatNumber(value)} kg`;
+const importRowIssues = (item, requireUnit = true) => {
+  const issues = [];
+  if (!item.material_name.trim()) issues.push("material name");
+  if (!Number.isFinite(Number(item.ordered_qty)) || Number(item.ordered_qty) <= 0) issues.push("quantity greater than zero");
+  if (requireUnit && !item.unit.trim()) issues.push("unit");
+  return issues;
+};
+const canKeepAsPackingNote = (item) =>
+  item.source_row && item.material_name.trim() && item.ordered_qty !== "" &&
+  Number(item.ordered_qty) === 0 && (Number(item.carton_qty) > 0 || Number(item.total_weight_kg) > 0);
+
+const describePackingNote = (item) => [
+  `Excel row ${item.source_row}: ${item.material_name}`,
+  item.article_code && `model ${item.article_code}`,
+  item.carton_qty !== "" && `${formatNumber(item.carton_qty)} CTN`,
+  item.total_weight_kg !== "" && formatWeight(item.total_weight_kg),
+  "zero material quantity",
+  item.notes,
+].filter(Boolean).join(" · ");
 const VIEWING_ITEMS_PER_PAGE = 15;
 const RECEIVED_ROWS_PER_PAGE = 15;
+const SLIPS_PER_PAGE = 15;
+const workspaceViews = [
+  { key: "list", label: "Slips", icon: List },
+  { key: "board", label: "Board", icon: LayoutGrid },
+  { key: "received", label: "Received materials", icon: PackageCheck },
+];
+const inputPanel = "rounded-xl border border-slate-200 bg-white";
+const tableHeader = "bg-slate-50 text-left text-xs font-semibold text-slate-600";
 
 const firstItem = (order) => order.items?.[0] || {};
 const firstContainer = (order) => order.containers?.[0] || {};
@@ -194,6 +224,8 @@ const orderToPayload = (order, status = order.status) => {
       qty_per_carton: Number(item.qty_per_carton || 0),
       ordered_qty: Number(item.ordered_qty || 0),
       unit_price: Number(item.unit_price || 0),
+      weight_per_carton_kg: optionalNumber(item.weight_per_carton_kg),
+      total_weight_kg: optionalNumber(item.total_weight_kg),
       price_currency: item.price_currency || "RMB",
       creditor: item.creditor || "",
       received_qty: Number(item.received_qty || 0),
@@ -232,12 +264,24 @@ export default function ImportTrackingPage() {
 
   const [orders, setOrders] = useState([]);
   const [materials, setMaterials] = useState([]);
-  const [report, setReport] = useState(null);
+  const [totalSlips, setTotalSlips] = useState(0);
+  const [workspaceView, setWorkspaceView] = useState("list");
+  const [slipsPage, setSlipsPage] = useState(1);
   const [filters, setFilters] = useState({ search: "", date_from: "", date_to: "", is_test: "0" });
   const [slip, setSlip] = useState(emptySlip);
   const [slipItems, setSlipItems] = useState([createSlipItem()]);
   const [editingId, setEditingId] = useState(null);
   const [showSlipForm, setShowSlipForm] = useState(false);
+  const [expandedItemId, setExpandedItemId] = useState(null);
+  const [draftStarted, setDraftStarted] = useState(false);
+  const fileInputRef = useRef(null);
+  const pageTopRef = useRef(null);
+  const loadSequence = useRef(0);
+  const [packingList, setPackingList] = useState(null);
+  const [readingPackingList, setReadingPackingList] = useState(false);
+  const [packingListError, setPackingListError] = useState("");
+  const [savingSlip, setSavingSlip] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [loading, setLoading] = useState(true);
   const [draggingId, setDraggingId] = useState(null);
   const [viewingOrder, setViewingOrder] = useState(null);
@@ -274,31 +318,37 @@ export default function ImportTrackingPage() {
     customCategoryItems[item.client_id] ? OTHER_CATEGORY_VALUE : item.category;
 
   const load = useCallback(async () => {
+    const sequence = ++loadSequence.current;
     setLoading(true);
     try {
-      const [ordersResult, materialsResult, reportResult] = await Promise.all([
+      const [ordersResult, materialsResult] = await Promise.all([
         api.getImportOrders(token, { ...filters, is_test: "0", limit: 300 }),
         api.getRawMaterials(token),
-        api.getImportReport(token, { ...filters, is_test: "0" }),
       ]);
 
+      if (sequence !== loadSequence.current) return;
       setOrders(ordersResult.data || []);
+      setTotalSlips(Number(ordersResult.total ?? ordersResult.data?.length ?? 0));
       setMaterials(materialsResult.data || []);
-      setReport(reportResult || null);
     } catch (error) {
+      if (sequence !== loadSequence.current) return;
       showToast({
         tone: "error",
         title: "Import tracking failed to load",
         message: error.message || "Could not load import tracking data.",
       });
     } finally {
-      setLoading(false);
+      if (sequence === loadSequence.current) setLoading(false);
     }
   }, [filters, showToast, token]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    pageTopRef.current?.scrollIntoView({ block: "start" });
+  }, [showSlipForm]);
 
   const groupedOrders = useMemo(() => {
     const groups = new Map(boardColumns.map((column) => [column.key, []]));
@@ -311,12 +361,13 @@ export default function ImportTrackingPage() {
     return groups;
   }, [orders]);
 
-  const summary = report?.summary || {
-    orders: orders.length,
-    materials: orders.reduce((sum, order) => sum + (order.items?.length || 0), 0),
-    containers: orders.reduce((sum, order) => sum + (order.containers?.length || 0), 0),
-    ordered_qty: orders.reduce((sum, order) => sum + Number(order.total_ordered_qty || 0), 0),
-    received_qty: orders.reduce((sum, order) => sum + Number(order.total_received_qty || 0), 0),
+  const slipsPageCount = Math.max(1, Math.ceil(orders.length / SLIPS_PER_PAGE));
+  const currentSlipsPage = Math.min(slipsPage, slipsPageCount);
+  const visibleSlips = orders.slice((currentSlipsPage - 1) * SLIPS_PER_PAGE, currentSlipsPage * SLIPS_PER_PAGE);
+  const changeFilter = (field, value) => {
+    setSlipsPage(1);
+    setReceivedRowsPage(1);
+    setFilters((current) => ({ ...current, [field]: value }));
   };
 
   const receivedRows = useMemo(
@@ -403,6 +454,12 @@ export default function ImportTrackingPage() {
   );
   const splitReceivedAvailable = Math.max(splitReceivedQty - splitPostedQty, 0);
   const splitAllocationLocked = splitRows.some((row) => Boolean(row.stock_added_at));
+  const packingNotes = packingList?.referenceItems ?? [];
+  const packingRows = packingList ? [...slipItems, ...packingNotes] : [];
+  const packingCartons = packingRows.reduce((sum, item) => sum + Number(item.carton_qty || 0), 0);
+  const packingWeight = packingRows.reduce((sum, item) => sum + Number(item.total_weight_kg || 0), 0);
+  const itemsToReview = slipItems.filter((item) => importRowIssues(item, Boolean(packingList)).length);
+  const firstPackingIssue = itemsToReview[0];
 
   const openViewingOrder = (order) => {
     setViewingItemsPage(1);
@@ -589,11 +646,37 @@ export default function ImportTrackingPage() {
   };
 
   const addSlipItem = () => {
-    setSlipItems((current) => [...current, createSlipItem()]);
+    const item = createSlipItem();
+    setSlipItems((current) => [...current, item]);
+    revealItem(item);
+  };
+
+  const revealItem = (item) => {
+    setExpandedItemId(item.client_id);
+    requestAnimationFrame(() => document.getElementById(`packing-row-${item.client_id}`)?.scrollIntoView({ block: "nearest" }));
   };
 
   const removeSlipItem = (index) => {
     setSlipItems((current) => (current.length > 1 ? current.filter((_, itemIndex) => itemIndex !== index) : current));
+  };
+
+  const keepAsPackingNote = (item) => {
+    if (slipItems.length < 2 || !canKeepAsPackingNote(item)) return;
+    setSlipItems((current) => current.filter((row) => row.client_id !== item.client_id));
+    setPackingList((current) => ({ ...current, referenceItems: [...(current.referenceItems ?? []), item] }));
+  };
+
+  const restorePackingNote = (item) => {
+    setSlipItems((current) => {
+      const next = [...current];
+      const index = next.findIndex((row) => !row.source_row || row.source_row > item.source_row);
+      next.splice(index === -1 ? next.length : index, 0, item);
+      return next;
+    });
+    setPackingList((current) => ({
+      ...current,
+      referenceItems: current.referenceItems.filter((row) => row.client_id !== item.client_id),
+    }));
   };
 
   const resetSlip = () => {
@@ -601,7 +684,58 @@ export default function ImportTrackingPage() {
     setSlipItems([createSlipItem()]);
     setEditingId(null);
     setShowSlipForm(false);
+    setDraftStarted(false);
+    setExpandedItemId(null);
     setCustomCategoryItems({});
+    setPackingList(null);
+    setPackingListError("");
+    setSaveError("");
+  };
+
+  const importPackingList = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || readingPackingList || editingId || savingSlip) return;
+    setDraftStarted(true);
+    setShowSlipForm(true);
+    setPackingListError("");
+    setSaveError("");
+    if (!/\.xlsx$/i.test(file.name) || file.size > 5 * 1024 * 1024) {
+      setPackingListError("Choose an .xlsx packing list up to 5 MB.");
+      return;
+    }
+    if ((packingList || slipItems.some((item) => item.material_name || item.ordered_qty)) &&
+        !window.confirm("Replace the material rows in this draft with the Excel rows?")) return;
+
+    setReadingPackingList(true);
+    try {
+      const bytes = await file.arrayBuffer();
+      const signature = new Uint8Array(bytes.slice(0, 4));
+      if (signature.join(",") !== "80,75,3,4") throw new Error("The file is not a valid .xlsx workbook.");
+      const { parseImportPackingList } = await import("../utils/importPackingList");
+      const { items, details, ...preview } = parseImportPackingList(bytes);
+      const { notes, ...shipment } = details;
+      const fieldsFromExcel = Object.fromEntries(Object.entries(shipment).filter(([, value]) => value || packingList));
+      setSlip((current) => {
+        const previousNotes = packingList
+          ? current.notes.replace(packingList.details.notes, "").trim()
+          : current.notes;
+        return {
+          ...current,
+          ...fieldsFromExcel,
+          order_date: packingList || current.order_date !== emptySlip.order_date ? current.order_date : "",
+          notes: [previousNotes, notes].filter(Boolean).join("\n"),
+        };
+      });
+      setSlipItems(items.map(createSlipItem));
+      setExpandedItemId(null);
+      setCustomCategoryItems({});
+      setPackingList({ ...preview, details, fileName: file.name });
+    } catch (error) {
+      setPackingListError(error.message || "Could not read the packing list.");
+    } finally {
+      setReadingPackingList(false);
+    }
   };
 
   const updateItemCategory = (index, value) => {
@@ -632,6 +766,8 @@ export default function ImportTrackingPage() {
         qty_per_carton: Number(item.qty_per_carton || 0),
         ordered_qty: Number(item.ordered_qty || 0),
         unit_price: Number(item.unit_price || 0),
+        weight_per_carton_kg: optionalNumber(item.weight_per_carton_kg),
+        total_weight_kg: optionalNumber(item.total_weight_kg),
         price_currency: item.price_currency || "RMB",
         creditor: item.creditor || "",
         received_qty: Number(item.received_qty || 0),
@@ -659,7 +795,10 @@ export default function ImportTrackingPage() {
       expected_delivery_date: slip.expected_delivery_date,
       status: "ORDERED",
       is_test: false,
-      notes: slip.notes,
+      notes: [
+        slip.notes,
+        packingNotes.length ? ["Packing-only lines", ...packingNotes.map(describePackingNote)].join("\n") : "",
+      ].filter(Boolean).join("\n\n"),
       items,
       containers: slip.container_number
         ? [
@@ -681,6 +820,7 @@ export default function ImportTrackingPage() {
 
   const submitSlip = async (event) => {
     event.preventDefault();
+    if (readingPackingList || savingSlip) return;
 
     if ((editingId && !canEditImport) || (!editingId && !canCreateImport)) {
       showToast({
@@ -691,6 +831,19 @@ export default function ImportTrackingPage() {
       return;
     }
 
+    if (firstPackingIssue) {
+      const row = firstPackingIssue.source_row ? `Excel row ${firstPackingIssue.source_row}` : "A material row";
+      const nextStep = canKeepAsPackingNote(firstPackingIssue) && slipItems.length > 1 ? " You can also keep it as a packing note." : "";
+      showToast({ tone: "error", title: `${row} needs review`, message: `Enter ${importRowIssues(firstPackingIssue, Boolean(packingList)).join(", ")}.${nextStep}` });
+      revealItem(firstPackingIssue);
+      return;
+    }
+    if (packingList?.declaredCartons != null &&
+        Math.abs(packingCartons - packingList.declaredCartons) > 0.01 &&
+        !window.confirm(`The form has ${formatNumber(packingCartons)} cartons and Excel declares ${formatNumber(packingList.declaredCartons)}. Save this difference?`)) return;
+
+    setSavingSlip(true);
+    setSaveError("");
     try {
       if (editingId) {
         const existing = orders.find((order) => Number(order.id) === Number(editingId));
@@ -709,16 +862,19 @@ export default function ImportTrackingPage() {
       resetSlip();
       await load();
     } catch (error) {
-      showToast({
-        tone: "error",
-        title: "Slip failed",
-        message: error.message || "Could not save this order slip.",
-      });
+      setSaveError(error.message || "Could not save this order slip.");
+    } finally {
+      setSavingSlip(false);
     }
   };
 
   const editSlip = (order) => {
-    if (!canEditImport) return;
+    if (!canEditImport || readingPackingList || savingSlip) return;
+    if (Number(editingId) === Number(order.id)) {
+      setShowSlipForm(true);
+      return;
+    }
+    if (draftStarted && !window.confirm("Replace your open draft by editing this slip?")) return;
 
     const container = firstContainer(order);
     const items = (order.items?.length ? order.items : [firstItem(order)]).map((item) => createSlipItem(item));
@@ -750,6 +906,11 @@ export default function ImportTrackingPage() {
     setSlipItems(items);
     setCustomCategoryItems(customCategories);
     setEditingId(order.id);
+    setDraftStarted(true);
+    setExpandedItemId(null);
+    setPackingList(null);
+    setPackingListError("");
+    setSaveError("");
     setShowSlipForm(true);
   };
 
@@ -899,6 +1060,8 @@ export default function ImportTrackingPage() {
         Rate: Number(item.unit_price || 0),
         Currency: item.price_currency || "RMB",
         Amount: Number(item.ordered_qty || 0) * Number(item.unit_price || 0),
+        "Weight per carton (kg)": optionalNumber(item.weight_per_carton_kg),
+        "Total weight (kg)": optionalNumber(item.total_weight_kg),
         Creditor: item.creditor || "",
         Note: item.notes || "",
         Received: Number(item.received_qty || 0),
@@ -908,39 +1071,35 @@ export default function ImportTrackingPage() {
       }))
     );
 
-  const exportReport = () => {
-    const rows = buildExportRows(orders);
-    const worksheet = XLSX.utils.json_to_sheet(rows);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "Import Board");
-    XLSX.writeFile(workbook, "import-tracking-board.xlsx");
+  const exportWorkbook = async (exportOrders, sheetName, fileName) => {
+    try {
+      const XLSX = await import("xlsx");
+      const worksheet = XLSX.utils.json_to_sheet(buildExportRows(exportOrders));
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, sheetName);
+      XLSX.writeFile(workbook, fileName);
+    } catch (error) {
+      showToast({ tone: "error", title: "Excel export failed", message: error.message });
+    }
   };
 
+  const exportReport = () => exportWorkbook(orders, "Import Board", "import-tracking-board.xlsx");
   const exportOrderSlip = (order) => {
-    const rows = buildExportRows([order]);
-    const worksheet = XLSX.utils.json_to_sheet(rows);
-    const workbook = XLSX.utils.book_new();
-    const sheetName = String(order.order_number || "Slip").slice(0, 31);
     const fileOrder = String(order.order_number || "import-slip").replace(/[^\w-]+/g, "-");
-
-    XLSX.utils.book_append_sheet(workbook, worksheet, sheetName || "Slip");
-    XLSX.writeFile(workbook, `${fileOrder}-items.xlsx`);
+    return exportWorkbook([order], "Import Slip", `${fileOrder}-items.xlsx`);
   };
 
-  const renderCard = (order, serialNumber) => {
+  const renderCard = (order) => {
     const items = order.items || [];
     const container = firstContainer(order);
-    const stockStatus = getStockEntryStatus(order);
-    const totalOrdered = items.reduce((sum, item) => sum + Number(item.ordered_qty || 0), 0);
-    const totalReceived = items.reduce((sum, item) => sum + Number(item.received_qty || 0), 0);
+    const receipt = getStockEntryStatus(order);
     const totalCartons = items.reduce((sum, item) => sum + Number(item.carton_qty || 0), 0);
-    const priceTotals = items.reduce((totals, item) => {
+    const unlinkedCount = items.filter((item) => !item.raw_material_id).length;
+    const prices = items.reduce((totals, item) => {
       const currency = item.price_currency || "RMB";
       totals[currency] = (totals[currency] || 0) + Number(item.ordered_qty || 0) * Number(item.unit_price || 0);
       return totals;
     }, {});
-    const linkedCount = items.filter((item) => item.raw_material_id).length;
-    const unlinkedCount = items.length - linkedCount;
 
     return (
       <article
@@ -952,164 +1111,167 @@ export default function ImportTrackingPage() {
           event.dataTransfer.setData("text/plain", String(order.id));
         }}
         onDragEnd={() => setDraggingId(null)}
-        className={`rounded-xl border border-slate-200 bg-white p-3 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${
-          Number(draggingId) === Number(order.id) ? "opacity-60" : ""
-        }`}
+        className={`space-y-3 rounded-xl border border-slate-200 bg-white p-3 shadow-sm ${Number(draggingId) === Number(order.id) ? "opacity-60" : ""}`}
       >
         <div className="flex items-start justify-between gap-2">
-          <div className="flex min-w-0 items-start gap-2">
-            <span className="shrink-0 rounded-md bg-slate-200 px-2 py-1 text-[11px] font-bold text-slate-600">
-              S.N. {serialNumber}
-            </span>
-            <div className="min-w-0">
-              <p className="truncate text-sm font-semibold text-slate-900">{order.order_number}</p>
-              <p className="truncate text-xs text-slate-500">{order.supplier_name}</p>
-            </div>
+          <div className="min-w-0">
+            <button type="button" onClick={() => openViewingOrder(order)} className="break-words rounded text-left text-sm font-semibold text-indigo-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500">{order.order_number}</button>
+            <p className="mt-0.5 break-words text-xs text-slate-600">{order.sender_name || order.supplier_name || "—"}</p>
           </div>
-          <div className="flex shrink-0 flex-col items-end gap-1">
-            <StatusBadge tone={statusTone[order.status] || "neutral"}>{label(order.status)}</StatusBadge>
-            <StatusBadge tone={stockStatus.tone}>{stockStatus.label}</StatusBadge>
+          <StatusBadge tone={receipt.tone}>{receipt.label}</StatusBadge>
+        </div>
+        <div className="space-y-1 text-xs text-slate-600">
+          <p className="font-medium text-slate-800">{formatNumber(items.length)} materials · {formatNumber(totalCartons)} CTN</p>
+          {order.destination && <p>{order.destination}{order.shipping_method && ` · ${order.shipping_method}`}</p>}
+          {order.expected_delivery_date && <p>Expected {compactDate(order.expected_delivery_date)}</p>}
+          {unlinkedCount > 0 && <p className="text-amber-800">{unlinkedCount} need a material link</p>}
+        </div>
+        <details className="text-xs text-slate-600">
+          <summary className="cursor-pointer font-medium text-slate-700">Shipment details</summary>
+          <div className="mt-2 space-y-1 break-words">
+            {order.agent_name && <p>Handled by {order.agent_name}</p>}
+            {order.vehicle_size && <p>Vehicle size {order.vehicle_size}</p>}
+            {container.container_number && <p>Container {container.container_number}</p>}
+            {Object.entries(prices).map(([currency, amount]) => <p key={currency}>{formatMoney(amount, currency)}</p>)}
           </div>
-        </div>
-
-        <div className="mt-3 space-y-2 text-xs text-slate-600">
-          <p className="font-medium text-slate-800">
-            {formatNumber(items.length)} {items.length === 1 ? "material" : "materials"}
-          </p>
-          <p>CTN total: <span className="font-semibold">{formatNumber(totalCartons)}</span></p>
-          <p>Ordered total: <span className="font-semibold">{formatNumber(totalOrdered)}</span></p>
-          <p>Received total: <span className="font-semibold">{formatNumber(totalReceived)}</span></p>
-          <p>
-            Price total:{" "}
-            <span className="font-semibold">
-              {Object.entries(priceTotals).length
-                ? Object.entries(priceTotals).map(([currency, amount]) => formatMoney(amount, currency)).join(" / ")
-                : "-"}
-            </span>
-          </p>
-          <p>Linked: {formatNumber(linkedCount)} / {formatNumber(items.length)}</p>
-          {unlinkedCount > 0 ? <p className="font-medium text-amber-700">{formatNumber(unlinkedCount)} item needs material link</p> : null}
-          <div className="space-y-1">
-            {items.slice(0, 3).map((item) => (
-              <p key={item.id || item.material_name} className="truncate">
-                {item.material_name || "No material"} · {formatNumber(item.ordered_qty)} {item.unit || ""}
-              </p>
-            ))}
-            {items.length > 3 ? <p className="text-slate-400">+ {items.length - 3} more</p> : null}
+        </details>
+        <div className="flex items-center gap-1 border-t border-slate-100 pt-2">
+          <Button size="sm" variant="ghost" onClick={() => openViewingOrder(order)}>View materials</Button>
+          <div className="ml-auto flex gap-1">
+            {canEditImport && <Button variant="ghost" size="sm" icon="edit" iconOnly onClick={() => editSlip(order)}>Edit {order.order_number}</Button>}
+            {canDeleteImport && <Button variant="ghost" size="sm" icon="delete" iconOnly onClick={() => deleteSlip(order)}>Delete {order.order_number}</Button>}
           </div>
-          <p>By: {order.agent_name || "-"}</p>
-          <p>Destination: {order.destination || "-"}</p>
-          <p>Vehicle size: {order.vehicle_size || "-"}</p>
-          <p>Transportation: {order.shipping_method || "-"}</p>
-          <p>Container: {container.container_number || "-"}</p>
-          <p>Expected: {order.expected_delivery_date ? formatDate(order.expected_delivery_date, { includeTime: false }) : "-"}</p>
-        </div>
-
-        <div className="mt-3 grid gap-2">
-          <Button size="sm" icon="check" onClick={() => openViewingOrder(order)}>
-            View / receive items
-          </Button>
-        </div>
-
-        <div className="mt-2 flex gap-2">
-          {canEditImport ? (
-            <Button size="sm" variant="secondary" icon="edit" onClick={() => editSlip(order)}>
-              Edit
-            </Button>
-          ) : null}
-          {canDeleteImport ? (
-            <Button size="sm" variant="danger" icon="delete" onClick={() => deleteSlip(order)}>
-              Delete
-            </Button>
-          ) : null}
         </div>
       </article>
     );
   };
 
   return (
-    <div className="space-y-6">
-      <PageHeader
-        eyebrow="Raw Material Logistics"
-        title="Import Tracking"
-        description="Create slips for supplier lists and record received quantities without adding raw material stock."
-        icon="purchase"
+    <div ref={pageTopRef} className="min-w-0 space-y-5">
+      <input
+        ref={fileInputRef}
+        type="file"
+        aria-label="Import packing list from Excel"
+        accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        disabled={readingPackingList || savingSlip || Boolean(editingId)}
+        onChange={importPackingList}
+        hidden
       />
-
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
-        <StatCard label="Slips" value={formatNumber(summary.orders)} icon="orders" />
-        <StatCard label="Materials" value={formatNumber(summary.materials)} icon="materials" />
-        <StatCard label="Containers" value={formatNumber(summary.containers)} icon="box" />
-        <StatCard label="Ordered Qty" value={formatNumber(summary.ordered_qty)} icon="purchase" />
-        <StatCard label="Received Qty" value={formatNumber(summary.received_qty)} icon="check" />
-      </div>
-
-      <SectionCard title="Start" subtitle="Create and export real import slips." icon="permission">
-        <div className="grid gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
-          <p className="text-sm text-slate-500">
-            All new slips are real import records and can update raw-material stock when received.
-          </p>
-          <div className="flex flex-col gap-2 sm:flex-row">
-            {canCreateImport ? (
-              <Button icon="plus" onClick={() => setShowSlipForm((open) => !open)}>
-                {showSlipForm ? "Close slip form" : "New import slip"}
-              </Button>
-            ) : null}
-            <Button variant="secondary" icon="download" onClick={exportReport} disabled={!orders.length}>
-              Export
-            </Button>
-          </div>
+      <header className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4 border-b border-slate-200 pb-5">
+        <div className="min-w-0">
+          {showSlipForm && (
+            <button
+              type="button"
+              disabled={readingPackingList || savingSlip}
+              onClick={() => setShowSlipForm(false)}
+              className="mb-3 inline-flex items-center gap-1.5 rounded text-sm font-medium text-indigo-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50"
+            >
+              <ArrowLeft size={16} aria-hidden="true" /> Import Tracking
+            </button>
+          )}
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-950 sm:text-3xl">
+            {showSlipForm ? editingId ? `Edit ${slip.order_number || "slip"}` : "New import slip" : "Import Tracking"}
+          </h1>
+          {!showSlipForm && <p className="mt-1 text-sm text-slate-600">Manage packing lists, shipments, and material receipts.</p>}
         </div>
-      </SectionCard>
+        {!showSlipForm && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" icon="download" onClick={exportReport} disabled={!orders.length}>Export Excel</Button>
+            {canCreateImport && (
+              <>
+                <Button variant="secondary" icon="plus" onClick={() => { setDraftStarted(true); setShowSlipForm(true); }}>
+                  {draftStarted ? "Resume draft" : "New import slip"}
+                </Button>
+                <Button onClick={() => fileInputRef.current?.click()} disabled={Boolean(editingId)}>
+                  <Upload size={16} aria-hidden="true" /> Import Excel
+                </Button>
+              </>
+            )}
+          </div>
+        )}
+      </header>
 
-      {showSlipForm ? (
-        <SectionCard
-          title={editingId ? "Edit order slip" : "New order slip"}
-          subtitle="Tracking only. This will not add raw material stock."
-          icon="purchase"
-        >
-          <form className="grid gap-5 p-4 md:grid-cols-2 xl:grid-cols-4" onSubmit={submitSlip}>
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 md:col-span-2 xl:col-span-4">
-              <div className="mb-4 flex items-center gap-3">
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-indigo-600 text-sm font-semibold text-white">1</span>
-                <p className="text-sm font-semibold text-slate-900">Slip details</p>
+      {showSlipForm && (
+        <section aria-label={editingId ? "Edit import slip" : "New import slip"}>
+          <form className="min-w-0 space-y-5" onSubmit={submitSlip}>
+            {!editingId && (
+              <div className={`${inputPanel} overflow-hidden`}>
+                <div className="flex flex-wrap items-center justify-between gap-4 p-4 sm:px-5">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700">
+                      <FileSpreadsheet size={21} aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="break-words text-sm font-semibold text-slate-900">
+                        {packingList?.fileName || "Excel packing list"}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-600">
+                        {readingPackingList ? "Reading workbook…" : packingList ? packingList.sheetName : "Auto-fill shipment details and materials from an .xlsx file."}
+                      </p>
+                    </div>
+                  </div>
+                  <Button variant="secondary" size="sm" disabled={readingPackingList || savingSlip} onClick={() => fileInputRef.current?.click()}>
+                    {packingList ? "Replace workbook" : "Choose Excel file"}
+                  </Button>
+                </div>
+                {packingListError && <p role="alert" className="border-t border-red-100 bg-red-50 px-5 py-3 text-sm text-red-800">{packingListError}</p>}
+                {packingList && (
+                  <>
+                    <dl aria-label="Packing list totals" className="grid grid-cols-3 divide-x divide-slate-200 border-t border-slate-200 bg-slate-50">
+                      <div className="min-w-0 px-3 py-3 sm:px-5">
+                        <dt className="text-xs font-medium text-slate-600">Materials</dt>
+                        <dd className="mt-1 font-semibold tabular-nums text-slate-900 sm:text-lg">{slipItems.length}</dd>
+                        {packingNotes.length > 0 && <p className="text-xs text-slate-600">+ {packingNotes.length} packing-only</p>}
+                      </div>
+                      <div className="min-w-0 px-3 py-3 sm:px-5">
+                        <dt className="text-xs font-medium text-slate-600">Cartons</dt>
+                        <dd className="mt-1 font-semibold tabular-nums text-slate-900 sm:text-lg">{formatNumber(packingCartons)}</dd>
+                        {packingList.declaredCartons != null && Math.abs(packingCartons - packingList.declaredCartons) > 0.01 && (
+                          <p className="text-xs font-medium text-amber-800">Excel {formatNumber(packingList.declaredCartons)}</p>
+                        )}
+                      </div>
+                      <div className="min-w-0 px-3 py-3 sm:px-5">
+                        <dt className="text-xs font-medium text-slate-600">Weight</dt>
+                        <dd className="mt-1 font-semibold tabular-nums text-slate-900 sm:text-lg">{formatWeight(packingWeight)}</dd>
+                        {packingList.declaredWeight != null && Math.abs(packingWeight - packingList.declaredWeight) > 0.01 && (
+                          <p className="text-xs font-medium text-amber-800">Excel {formatWeight(packingList.declaredWeight)}</p>
+                        )}
+                      </div>
+                    </dl>
+                    {packingList.warnings.length > 0 && (
+                      <details className="border-t border-slate-200 px-5 py-3 text-sm text-amber-900">
+                        <summary className="cursor-pointer font-medium">Excel checks ({packingList.warnings.length})</summary>
+                        <ul className="mt-2 list-disc space-y-1 pl-4">
+                          {packingList.warnings.map((warning) => <li key={warning}>{warning}</li>)}
+                        </ul>
+                      </details>
+                    )}
+                  </>
+                )}
               </div>
-              <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-                <Field label="Supplier">
-                  <TextInput value={slip.supplier_name} onChange={(event) => updateSlip("supplier_name", event.target.value)} placeholder="Optional" />
+            )}
+            <section className={inputPanel} aria-labelledby="import-shipment-heading">
+              <h2 id="import-shipment-heading" className="border-b border-slate-200 px-4 py-3 text-base font-semibold text-slate-900 sm:px-5">Shipment details</h2>
+              <div className="grid gap-4 p-4 sm:grid-cols-2 sm:px-5 xl:grid-cols-4">
+                <Field label="Shipper">
+                  <TextInput value={slip.sender_name} onChange={(event) => updateSlip("sender_name", event.target.value)} />
                 </Field>
-                <Field label="Order date">
+                <Field label="Supplier">
+                  <TextInput value={slip.supplier_name} onChange={(event) => updateSlip("supplier_name", event.target.value)} />
+                </Field>
+                <Field label="Order date" hint={packingList && !slip.order_date ? "Enter the purchase order date." : undefined}>
                   <TextInput type="date" value={slip.order_date} onChange={(event) => updateSlip("order_date", event.target.value)} required />
                 </Field>
-                <Field label="By">
-                  <TextInput value={slip.agent_name} onChange={(event) => updateSlip("agent_name", event.target.value)} placeholder="Who ordered / handled" />
-                </Field>
-                <Field label="Country / place">
-                  <TextInput value={slip.supplier_country} onChange={(event) => updateSlip("supplier_country", event.target.value)} placeholder="China, India..." />
-                </Field>
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 md:col-span-2 xl:col-span-4">
-              <div className="mb-4 flex items-center gap-3">
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-indigo-600 text-sm font-semibold text-white">2</span>
-                <p className="text-sm font-semibold text-slate-900">Loading details</p>
-              </div>
-              <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
                 <Field label="Loading date">
                   <TextInput type="date" value={slip.loading_date} onChange={(event) => updateSlip("loading_date", event.target.value)} />
                 </Field>
-                <Field label="Mode of transportation">
-                  <SelectInput value={slip.shipping_method} onChange={(event) => updateSlip("shipping_method", event.target.value)}>
-                    {transportOptions.map((option) => (
-                      <option key={option} value={option}>
-                        {option}
-                      </option>
-                    ))}
-                  </SelectInput>
+                <Field label="Transit / destination">
+                  <TextInput value={slip.destination} onChange={(event) => updateSlip("destination", event.target.value)} />
                 </Field>
-                <Field label="Destination">
-                  <TextInput value={slip.destination} onChange={(event) => updateSlip("destination", event.target.value)} placeholder="Calcutta, Birgunj..." />
+                <Field label="Transport mode">
+                  <SelectInput value={slip.shipping_method} onChange={(event) => updateSlip("shipping_method", event.target.value)}>
+                    {transportOptions.map((option) => <option key={option} value={option}>{option}</option>)}
+                  </SelectInput>
                 </Field>
                 <Field label="Vehicle no.">
                   <TextInput value={slip.vehicle_no} onChange={(event) => updateSlip("vehicle_no", event.target.value)} />
@@ -1117,205 +1279,368 @@ export default function ImportTrackingPage() {
                 <Field label="Vehicle size">
                   <TextInput value={slip.vehicle_size} onChange={(event) => updateSlip("vehicle_size", event.target.value)} placeholder="68 CBM" />
                 </Field>
-                <Field label="Transportation name">
-                  <TextInput value={slip.ocean_company} onChange={(event) => updateSlip("ocean_company", event.target.value)} placeholder="Blue Ocean" />
-                </Field>
               </div>
-            </div>
-
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 md:col-span-2 xl:col-span-4">
-              <div className="mb-4 flex items-center gap-3">
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-indigo-600 text-sm font-semibold text-white">3</span>
-                <p className="text-sm font-semibold text-slate-900">Other details</p>
-              </div>
-              <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-                <Field label="Expected date">
-                  <TextInput type="date" value={slip.expected_delivery_date} onChange={(event) => updateSlip("expected_delivery_date", event.target.value)} />
-                </Field>
-                <Field label="Tracking / bill no.">
-                  <TextInput value={slip.tracking_number} onChange={(event) => updateSlip("tracking_number", event.target.value)} />
-                </Field>
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 md:col-span-2 xl:col-span-4">
-              <div className="mb-4 flex items-center gap-3">
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-indigo-600 text-sm font-semibold text-white">4</span>
-                <div>
-                  <p className="text-sm font-semibold text-slate-900">Materials in this order</p>
-                  <p className="text-xs text-slate-500">Add every raw material from this purchase slip.</p>
-                </div>
-              </div>
-
-              <div className="space-y-3">
-                {slipItems.map((item, index) => (
-                  <div key={item.client_id} className="rounded-xl border border-slate-200 bg-white p-3">
-                    <div className="mb-3 flex items-center justify-between gap-3">
-                      <p className="text-sm font-semibold text-slate-900">Item {index + 1}</p>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        icon="delete"
-                        onClick={() => removeSlipItem(index)}
-                        disabled={slipItems.length === 1}
-                      >
-                        Remove row
-                      </Button>
-                    </div>
-                    <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-                      <Field label="Existing raw material">
-                        <Select
-                          options={materialOptions}
-                          value={getSelectedMaterialOption(item.raw_material_id)}
-                          onChange={(selected) => updateSlipItem(index, "raw_material_id", selected?.value || "")}
-                          placeholder="Search raw material..."
-                          isClearable
-                          menuPortalTarget={document.body}
-                          menuPosition="fixed"
-                          styles={selectStyles}
-                        />
-                      </Field>
-                      <Field label="Name">
-                        <TextInput value={item.material_name} onChange={(event) => updateSlipItem(index, "material_name", event.target.value)} required />
-                      </Field>
-                      <Field label="Article code">
-                        <TextInput value={item.article_code} onChange={(event) => updateSlipItem(index, "article_code", event.target.value)} />
-                      </Field>
-                      <Field label="Category">
-                        <SelectInput value={getCategorySelectValue(item)} onChange={(event) => updateItemCategory(index, event.target.value)}>
-                          <option value="">Select category</option>
-                          {categoryOptions.map((category) => (
-                            <option key={category} value={category}>
-                              {category}
-                            </option>
-                          ))}
-                          <option value={OTHER_CATEGORY_VALUE}>Other</option>
-                        </SelectInput>
-                        {customCategoryItems[item.client_id] ? (
-                          <TextInput
-                            className="mt-2"
-                            value={item.category}
-                            onChange={(event) => updateSlipItem(index, "category", event.target.value)}
-                            placeholder="Enter new category"
-                          />
-                        ) : null}
-                      </Field>
-                      <Field label="Color">
-                        <TextInput value={item.color} onChange={(event) => updateSlipItem(index, "color", event.target.value)} />
-                      </Field>
-                      <Field label="Size">
-                        <TextInput
-                          value={item.size}
-                          onChange={(event) => updateSlipItem(index, "size", event.target.value)}
-                          placeholder="26-30, 31-35..."
-                        />
-                      </Field>
-                      <Field label="CTN">
-                        <TextInput
-                          type="text"
-                          inputMode="decimal"
-                          value={item.carton_qty}
-                          onChange={(event) => updateSlipItem(index, "carton_qty", decimalNumberValue(event.target.value))}
-                        />
-                      </Field>
-                      <Field label="QTY/CTN">
-                        <TextInput
-                          type="text"
-                          inputMode="decimal"
-                          value={item.qty_per_carton}
-                          onChange={(event) => updateSlipItem(index, "qty_per_carton", decimalNumberValue(event.target.value))}
-                        />
-                      </Field>
-                      <Field label="Total qty">
-                        <TextInput
-                          type="text"
-                          inputMode="decimal"
-                          value={item.ordered_qty}
-                          onChange={(event) => updateSlipItem(index, "ordered_qty", decimalNumberValue(event.target.value))}
-                          required
-                        />
-                      </Field>
-                      <Field label="Unit">
-                        <TextInput value={item.unit} onChange={(event) => updateSlipItem(index, "unit", event.target.value)} />
-                      </Field>
-                      <Field label="Rate">
-                        <TextInput
-                          type="text"
-                          inputMode="decimal"
-                          value={item.unit_price}
-                          onChange={(event) => updateSlipItem(index, "unit_price", decimalNumberValue(event.target.value))}
-                        />
-                      </Field>
-                      <Field label="Amount">
-                        <TextInput value={formatMoney(Number(item.ordered_qty || 0) * Number(item.unit_price || 0), item.price_currency)} disabled />
-                      </Field>
-                      <Field label="Currency">
-                        <SelectInput value={item.price_currency || "RMB"} onChange={(event) => updateSlipItem(index, "price_currency", event.target.value)}>
-                          {priceCurrencyOptions.map((currency) => (
-                            <option key={currency} value={currency}>
-                              {currency}
-                            </option>
-                          ))}
-                        </SelectInput>
-                      </Field>
-                      <Field label="Creditor">
-                        <TextInput value={item.creditor} onChange={(event) => updateSlipItem(index, "creditor", event.target.value)} />
-                      </Field>
-                      <Field label="Note">
-                        <TextInput value={item.notes} onChange={(event) => updateSlipItem(index, "notes", event.target.value)} placeholder="SAMBA, BOSS LS..." />
-                      </Field>
-                    </div>
+              <details className="border-t border-slate-200 px-4 py-3 sm:px-5">
+                <summary className="cursor-pointer text-sm font-medium text-slate-700">More shipment details and notes</summary>
+                <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                  <Field label="Handled by">
+                    <TextInput value={slip.agent_name} onChange={(event) => updateSlip("agent_name", event.target.value)} />
+                  </Field>
+                  <Field label="Supplier country / place">
+                    <TextInput value={slip.supplier_country} onChange={(event) => updateSlip("supplier_country", event.target.value)} />
+                  </Field>
+                  <Field label="Transportation name">
+                    <TextInput value={slip.ocean_company} onChange={(event) => updateSlip("ocean_company", event.target.value)} />
+                  </Field>
+                  <Field label="Expected date">
+                    <TextInput type="date" value={slip.expected_delivery_date} onChange={(event) => updateSlip("expected_delivery_date", event.target.value)} />
+                  </Field>
+                  <Field label="Tracking / bill no.">
+                    <TextInput value={slip.tracking_number} onChange={(event) => updateSlip("tracking_number", event.target.value)} />
+                  </Field>
+                  <div className="sm:col-span-2 xl:col-span-4">
+                    <Field label="Slip notes">
+                      <textarea className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-4 focus:ring-indigo-100" rows={3} value={slip.notes} onChange={(event) => updateSlip("notes", event.target.value)} />
+                    </Field>
                   </div>
-                ))}
-              </div>
-            </div>
-            <div className="sticky bottom-3 z-10 md:col-span-2 xl:col-span-4">
-              <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white/95 p-3 shadow-lg backdrop-blur sm:flex-row sm:items-center sm:justify-between">
-                <Button variant="secondary" icon="plus" onClick={addSlipItem}>
-                  Add material row
-                </Button>
-                <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-                  <Button variant="secondary" onClick={resetSlip}>
-                    Cancel
-                  </Button>
-                  <Button type="submit" icon={editingId ? "check" : "plus"}>
-                    {editingId ? "Update slip" : "Create slip"}
-                  </Button>
                 </div>
+              </details>
+            </section>
+
+            <section className={inputPanel} aria-labelledby="import-materials-heading">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
+                <h2 id="import-materials-heading" className="text-base font-semibold text-slate-900">Materials <span className="ml-1 text-sm font-medium text-slate-500">({slipItems.length})</span></h2>
+                <Button variant="secondary" size="sm" icon="plus" onClick={addSlipItem}>Add row</Button>
+              </div>
+              {packingList && firstPackingIssue && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-amber-100 bg-amber-50 px-4 py-2 text-sm text-amber-950 sm:px-5">
+                  <p>{itemsToReview.length} {itemsToReview.length === 1 ? "row needs" : "rows need"} review</p>
+                  <Button variant="secondary" size="sm" onClick={() => revealItem(firstPackingIssue)}>Review first row</Button>
+                </div>
+              )}
+              <div className="overflow-x-auto border-t border-slate-200">
+                <table className="w-full text-sm">
+                  <thead className={tableHeader}>
+                    <tr>
+                      <th scope="col" className="hidden px-4 py-3 sm:table-cell">S.N.</th>
+                      <th scope="col" className="px-3 py-3 sm:px-4">Material</th>
+                      <th scope="col" className="hidden px-4 py-3 text-right md:table-cell">Cartons</th>
+                      <th scope="col" className="px-2 py-3 text-right sm:px-4">Quantity</th>
+                      <th scope="col" className="hidden px-4 py-3 text-right lg:table-cell">Rate</th>
+                      <th scope="col" className="hidden px-4 py-3 text-right lg:table-cell">Weight</th>
+                      <th scope="col" className="px-2 py-3 text-right sm:px-4"><span className="sr-only">Edit</span></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {slipItems.map((item, index) => {
+                      const open = expandedItemId === item.client_id;
+                      const issues = importRowIssues(item, Boolean(packingList));
+                      const needsReview = Boolean(packingList) && issues.length > 0;
+                      const rowId = `packing-row-${item.client_id}`;
+                      const title = item.material_name || `New material ${index + 1}`;
+                      return (
+                        <Fragment key={item.client_id}>
+                          <tr id={rowId} className={`scroll-mt-4 ${needsReview ? "bg-amber-50/70" : open ? "bg-indigo-50/50" : "hover:bg-slate-50"}`}>
+                            <td className="hidden px-4 py-3 tabular-nums text-slate-500 sm:table-cell">{index + 1}</td>
+                            <th scope="row" className="min-w-[8.5rem] px-3 py-3 text-left font-medium sm:px-4">
+                              <span className="block break-words text-slate-900">{title}</span>
+                              <span className="mt-0.5 block text-xs font-normal text-slate-600">
+                                {[item.article_code, item.source_row && `Excel row ${item.source_row}`].filter(Boolean).join(" · ")}
+                              </span>
+                              {needsReview && <span className="mt-0.5 block text-xs font-medium text-amber-800">Needs review</span>}
+                            </th>
+                            <td className="hidden whitespace-nowrap px-4 py-3 text-right tabular-nums md:table-cell">{item.carton_qty === "" ? "—" : formatNumber(item.carton_qty)}</td>
+                            <td className="px-2 py-3 text-right tabular-nums sm:px-4">
+                              <span className="whitespace-nowrap font-medium text-slate-900">{item.ordered_qty === "" ? "—" : formatNumber(item.ordered_qty)}</span>
+                              {item.unit && <span className="block text-xs text-slate-600 sm:ml-1 sm:inline">{item.unit}</span>}
+                            </td>
+                            <td className="hidden whitespace-nowrap px-4 py-3 text-right tabular-nums lg:table-cell">{item.unit_price === "" ? "—" : formatMoney(item.unit_price, item.price_currency)}</td>
+                            <td className="hidden whitespace-nowrap px-4 py-3 text-right tabular-nums lg:table-cell">{formatWeight(item.total_weight_kg)}</td>
+                            <td className="px-2 py-3 text-right sm:px-4">
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                aria-label={`${open ? "Close" : "Edit"} material row ${index + 1}`}
+                                aria-expanded={open}
+                                onClick={() => setExpandedItemId(open ? null : item.client_id)}
+                              >
+                                <span className="hidden sm:inline">{open ? "Done" : "Edit"}</span>
+                                <ChevronDown size={14} aria-hidden="true" className={open ? "rotate-180" : ""} />
+                              </Button>
+                            </td>
+                          </tr>
+                          {open && (
+                            <tr>
+                              <td colSpan={7} className="bg-slate-50 px-3 py-4 sm:px-5">
+                                <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                                  <div>
+                                    <p className="font-semibold text-slate-900">Edit material row {index + 1}</p>
+                                    {needsReview && <p className="mt-1 text-xs font-medium text-amber-800">Enter {issues.join(", ")}.</p>}
+                                  </div>
+                                  <div className="flex flex-wrap gap-2">
+                                    {packingList && canKeepAsPackingNote(item) && slipItems.length > 1 && (
+                                      <Button size="sm" variant="secondary" onClick={() => keepAsPackingNote(item)}>Keep as packing note</Button>
+                                    )}
+                                    <Button size="sm" variant="ghost" icon="delete" onClick={() => removeSlipItem(index)} disabled={slipItems.length === 1}>Remove row</Button>
+                                  </div>
+                                </div>
+                                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                                    <Field label="Existing raw material">
+                                      <Select
+                                        options={materialOptions}
+                                        value={getSelectedMaterialOption(item.raw_material_id)}
+                                        onChange={(selected) => updateSlipItem(index, "raw_material_id", selected?.value || "")}
+                                        placeholder="Search raw material..."
+                                        isClearable
+                                        menuPortalTarget={document.body}
+                                        menuPosition="fixed"
+                                        styles={selectStyles}
+                                      />
+                                    </Field>
+                                    <Field label="Name">
+                                      <TextInput value={item.material_name} onChange={(event) => updateSlipItem(index, "material_name", event.target.value)} required />
+                                    </Field>
+                                    <Field label="Article code">
+                                      <TextInput value={item.article_code} onChange={(event) => updateSlipItem(index, "article_code", event.target.value)} />
+                                    </Field>
+                                    <Field label="Category">
+                                      <SelectInput value={getCategorySelectValue(item)} onChange={(event) => updateItemCategory(index, event.target.value)}>
+                                        <option value="">Select category</option>
+                                        {categoryOptions.map((category) => (
+                                          <option key={category} value={category}>
+                                            {category}
+                                          </option>
+                                        ))}
+                                        <option value={OTHER_CATEGORY_VALUE}>Other</option>
+                                      </SelectInput>
+                                      {customCategoryItems[item.client_id] ? (
+                                        <TextInput
+                                          className="mt-2"
+                                          value={item.category}
+                                          onChange={(event) => updateSlipItem(index, "category", event.target.value)}
+                                          placeholder="Enter new category"
+                                        />
+                                      ) : null}
+                                    </Field>
+                                    <Field label="Color">
+                                      <TextInput value={item.color} onChange={(event) => updateSlipItem(index, "color", event.target.value)} />
+                                    </Field>
+                                    <Field label="Size">
+                                      <TextInput
+                                        value={item.size}
+                                        onChange={(event) => updateSlipItem(index, "size", event.target.value)}
+                                        placeholder="26-30, 31-35..."
+                                      />
+                                    </Field>
+                                    <Field label="CTN">
+                                      <TextInput
+                                        type="text"
+                                        inputMode="decimal"
+                                        value={item.carton_qty}
+                                        onChange={(event) => updateSlipItem(index, "carton_qty", decimalNumberValue(event.target.value))}
+                                      />
+                                    </Field>
+                                    <Field label="QTY/CTN">
+                                      <TextInput
+                                        type="text"
+                                        inputMode="decimal"
+                                        value={item.qty_per_carton}
+                                        onChange={(event) => updateSlipItem(index, "qty_per_carton", decimalNumberValue(event.target.value))}
+                                      />
+                                    </Field>
+                                    <Field label="Total qty">
+                                      <TextInput
+                                        type="text"
+                                        inputMode="decimal"
+                                        value={item.ordered_qty}
+                                        onChange={(event) => updateSlipItem(index, "ordered_qty", decimalNumberValue(event.target.value))}
+                                        required
+                                      />
+                                    </Field>
+                                    <Field label="Unit">
+                                      <TextInput value={item.unit} onChange={(event) => updateSlipItem(index, "unit", event.target.value)} />
+                                    </Field>
+                                    <Field label="Weight per carton (kg)">
+                                      <TextInput type="number" min="0" max="999999999.999" step="0.001" value={item.weight_per_carton_kg} onChange={(event) => updateSlipItem(index, "weight_per_carton_kg", event.target.value)} />
+                                    </Field>
+                                    <Field label="Total weight (kg)">
+                                      <TextInput type="number" min="0" max="999999999.999" step="0.001" value={item.total_weight_kg} onChange={(event) => updateSlipItem(index, "total_weight_kg", event.target.value)} />
+                                    </Field>
+                                    <Field label="Rate">
+                                      <TextInput
+                                        type="text"
+                                        inputMode="decimal"
+                                        value={item.unit_price}
+                                        onChange={(event) => updateSlipItem(index, "unit_price", decimalNumberValue(event.target.value))}
+                                      />
+                                    </Field>
+                                    <Field label="Amount">
+                                      <TextInput value={formatMoney(Number(item.ordered_qty || 0) * Number(item.unit_price || 0), item.price_currency)} disabled />
+                                    </Field>
+                                    <Field label="Currency">
+                                      <SelectInput value={item.price_currency || "RMB"} onChange={(event) => updateSlipItem(index, "price_currency", event.target.value)}>
+                                        {priceCurrencyOptions.map((currency) => (
+                                          <option key={currency} value={currency}>
+                                            {currency}
+                                          </option>
+                                        ))}
+                                      </SelectInput>
+                                    </Field>
+                                    <Field label="Creditor">
+                                      <TextInput value={item.creditor} onChange={(event) => updateSlipItem(index, "creditor", event.target.value)} />
+                                    </Field>
+                                    <Field label="Note">
+                                      <TextInput value={item.notes} onChange={(event) => updateSlipItem(index, "notes", event.target.value)} placeholder="SAMBA, BOSS LS..." />
+                                    </Field>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {packingNotes.length > 0 && (
+                <div className="border-t border-slate-200 bg-slate-50 px-4 py-3 text-sm sm:px-5">
+                  <h3 className="font-semibold text-slate-900">Packing-only lines</h3>
+                  <ul className="mt-1 divide-y divide-slate-200 text-slate-700">
+                    {packingNotes.map((item) => (
+                      <li key={item.client_id} className="flex flex-wrap items-center justify-between gap-x-3 py-1">
+                        <span>{describePackingNote(item)}</span>
+                        <Button variant="ghost" size="sm" onClick={() => restorePackingNote(item)}>Restore as material</Button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </section>
+
+            <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white/95 p-3 pr-16 shadow-sm backdrop-blur">
+              {saveError && <p role="alert" className="w-full break-words rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800">{saveError}</p>}
+              <p className="text-sm text-slate-600">{slipItems.length} material {slipItems.length === 1 ? "row" : "rows"}{packingNotes.length > 0 && ` · ${packingNotes.length} packing-only`}</p>
+              <div className="ml-auto flex flex-wrap gap-2">
+                <Button variant="secondary" onClick={resetSlip} disabled={readingPackingList || savingSlip}>Discard draft</Button>
+                <Button type="submit" icon="check" disabled={readingPackingList || savingSlip}>
+                  {savingSlip ? "Saving…" : editingId ? "Update slip" : "Create slip"}
+                </Button>
               </div>
             </div>
           </form>
-        </SectionCard>
-      ) : null}
+        </section>
+      )}
 
-      <SectionCard title="Import board" subtitle="Drag slips from left to right as work progresses." icon="ledger">
-        <div className="space-y-4 p-4">
-          <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_160px_160px_auto]">
-            <TextInput
-              placeholder="Search supplier, by, material, container..."
-              value={filters.search}
-              onChange={(event) => setFilters((current) => ({ ...current, search: event.target.value }))}
-            />
-            <TextInput
-              type="date"
-              value={filters.date_from}
-              onChange={(event) => setFilters((current) => ({ ...current, date_from: event.target.value }))}
-            />
-            <TextInput
-              type="date"
-              value={filters.date_to}
-              onChange={(event) => setFilters((current) => ({ ...current, date_to: event.target.value }))}
-            />
-            <Button variant="secondary" icon="refresh" onClick={load}>
-              Refresh
-            </Button>
+      {!showSlipForm && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-end justify-between gap-4 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
+            <div aria-label="Import tracking views" role="group" className="flex flex-wrap gap-1 rounded-lg bg-slate-100 p-1">
+              {workspaceViews.map(({ key, label: viewLabel, icon: ViewIcon }) => (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={workspaceView === key}
+                  onClick={() => setWorkspaceView(key)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-2 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${workspaceView === key ? "bg-white text-indigo-700 shadow-sm" : "text-slate-600 hover:text-slate-900"}`}
+                >
+                  <ViewIcon size={15} aria-hidden="true" /> {viewLabel}
+                </button>
+              ))}
+            </div>
+            <Button variant="ghost" size="sm" icon="refresh" onClick={load} disabled={loading}>Refresh</Button>
+            <div className="grid w-full min-w-0 grid-cols-2 gap-3 md:grid-cols-[minmax(0,1fr)_minmax(9rem,11rem)_minmax(9rem,11rem)]">
+              <div className="relative col-span-2 md:col-span-1">
+                <label htmlFor="import-search" className="mb-1.5 block text-sm font-medium text-slate-700">Search slips</label>
+                <div className="relative">
+                  <Search size={16} aria-hidden="true" className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" />
+                  <input
+                    id="import-search"
+                    placeholder="Slip number, shipper, material or container"
+                    value={filters.search}
+                    onChange={(event) => changeFilter("search", event.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pl-10 pr-3 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-4 focus:ring-indigo-100"
+                  />
+                </div>
+              </div>
+              <Field label="Order date from">
+                <TextInput type="date" value={filters.date_from} onChange={(event) => changeFilter("date_from", event.target.value)} />
+              </Field>
+              <Field label="Order date to">
+                <TextInput type="date" value={filters.date_to} onChange={(event) => changeFilter("date_to", event.target.value)} />
+              </Field>
+            </div>
           </div>
 
           {loading ? (
-            <div className="rounded-xl border border-slate-200 bg-white px-4 py-8 text-center text-sm text-slate-500">
-              Loading import board...
-            </div>
-          ) : (
+            <p className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600" role="status">Loading import slips…</p>
+          ) : workspaceView === "list" ? (
+            <section className={`${inputPanel} overflow-hidden`} aria-label="Import slips">
+              {orders.length === 0 ? (
+                <div className="px-4 py-12 text-center">
+                  <p className="font-semibold text-slate-900">No slips found</p>
+                  <p className="mt-1 text-sm text-slate-600">{filters.search || filters.date_from || filters.date_to ? "Try a different search or date range." : "Import an Excel packing list or start a new slip."}</p>
+                </div>
+              ) : (
+                <>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead className={tableHeader}>
+                        <tr>
+                          <th scope="col" className="px-3 py-3 sm:px-4">Slip / shipper</th>
+                          <th scope="col" className="px-2 py-3 sm:px-4">Stage</th>
+                          <th scope="col" className="hidden px-4 py-3 md:table-cell">Destination</th>
+                          <th scope="col" className="hidden px-4 py-3 text-right lg:table-cell">Materials</th>
+                          <th scope="col" className="hidden px-4 py-3 lg:table-cell">Order date</th>
+                          <th scope="col" className="px-2 py-3 text-right sm:px-4"><span className="sr-only">Actions</span></th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {visibleSlips.map((order) => {
+                          const receipt = getStockEntryStatus(order);
+                          return (
+                            <tr key={order.id} className="hover:bg-slate-50">
+                              <th scope="row" className="px-3 py-3 text-left font-medium sm:px-4">
+                                <button type="button" onClick={() => openViewingOrder(order)} className="break-words rounded text-left font-semibold text-indigo-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500">{order.order_number}</button>
+                                <p className="mt-0.5 break-words text-xs font-normal text-slate-600">{order.sender_name || order.supplier_name || "—"}</p>
+                              </th>
+                              <td className="px-2 py-3 sm:px-4">
+                                <StatusBadge tone={statusTone[order.status] || "neutral"}>{boardColumns.find((stage) => stage.key === order.status)?.title || label(order.status)}</StatusBadge>
+                                <p className="mt-1 text-xs text-slate-600">{receipt.label}</p>
+                              </td>
+                              <td className="hidden px-4 py-3 text-slate-700 md:table-cell">
+                                {order.destination || "—"}
+                                {firstContainer(order).container_number && <p className="mt-0.5 text-xs text-slate-600">{firstContainer(order).container_number}</p>}
+                              </td>
+                              <td className="hidden px-4 py-3 text-right tabular-nums text-slate-700 lg:table-cell">{order.items?.length || 0}</td>
+                              <td className="hidden whitespace-nowrap px-4 py-3 text-slate-700 lg:table-cell">{compactDate(order.order_date) || "—"}</td>
+                              <td className="px-2 py-3 sm:px-4">
+                                <div className="flex justify-end gap-1">
+                                  {canEditImport && <Button variant="ghost" size="sm" icon="edit" iconOnly onClick={() => editSlip(order)}>Edit {order.order_number}</Button>}
+                                  {canDeleteImport && <Button variant="ghost" size="sm" icon="delete" iconOnly onClick={() => deleteSlip(order)}>Delete {order.order_number}</Button>}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 p-3 sm:px-4">
+                    <p className="text-sm text-slate-600">
+                      {(currentSlipsPage - 1) * SLIPS_PER_PAGE + 1}–{(currentSlipsPage - 1) * SLIPS_PER_PAGE + visibleSlips.length} of {formatNumber(orders.length)} slips
+                      {totalSlips > orders.length && ` loaded · ${formatNumber(totalSlips)} match your filters`}
+                    </p>
+                    {slipsPageCount > 1 && (
+                      <div className="flex gap-2">
+                        <Button variant="secondary" size="sm" onClick={() => setSlipsPage(currentSlipsPage - 1)} disabled={currentSlipsPage === 1}>Previous</Button>
+                        <Button variant="secondary" size="sm" onClick={() => setSlipsPage(currentSlipsPage + 1)} disabled={currentSlipsPage === slipsPageCount}>Next</Button>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </section>
+          ) : workspaceView === "board" ? (
             <div className="overflow-x-auto pb-2">
               <div className="flex w-max min-w-full gap-3">
                 {boardColumns.map((column) => {
@@ -1345,7 +1670,7 @@ export default function ImportTrackingPage() {
                       </div>
                       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-auto p-3">
                         {columnOrders.length ? (
-                          columnOrders.map((order, index) => renderCard(order, index + 1))
+                          columnOrders.map(renderCard)
                         ) : (
                           <div className="rounded-xl border border-dashed border-slate-200 bg-white/70 px-3 py-6 text-center text-xs text-slate-400">
                             Drop slips here
@@ -1357,147 +1682,147 @@ export default function ImportTrackingPage() {
                 })}
               </div>
             </div>
-          )}
-        </div>
-      </SectionCard>
-
-      <SectionCard
-        title="Received materials"
-        subtitle="Items that have been marked received from import slips."
-        icon="check"
-      >
-        <div className="p-4">
-          {receivedRows.length ? (
-            <>
-              <div className="space-y-3 md:hidden">
-                {paginatedReceivedRows.map((row) => (
-                  <article key={row.id} className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="truncate text-sm font-semibold text-slate-900">{row.material_name}</p>
-                        <p className="mt-1 text-xs text-slate-500">
-                          {row.order_number} · {row.supplier_name || "-"}
-                        </p>
-                      </div>
-                      <StatusBadge tone={row.remaining_qty > 0 ? "warning" : "success"}>{row.status}</StatusBadge>
-                    </div>
-                    <div className="mt-3 grid grid-cols-2 gap-2 text-xs text-slate-600">
-                      <p>Article: <span className="font-medium text-slate-800">{row.article_code || "-"}</span></p>
-                      <p>Color: <span className="font-medium text-slate-800">{row.color || "-"}</span></p>
-                      <p>Size: <span className="font-medium text-slate-800">{row.size || "-"}</span></p>
-                      <p>Ordered: <span className="font-medium text-slate-800">{formatNumber(row.ordered_qty)} {row.unit}</span></p>
-                      <p>CTN: <span className="font-medium text-slate-800">{formatNumber(row.carton_qty)}</span></p>
-                      <p>Price: <span className="font-medium text-slate-800">{formatMoney(row.unit_price, row.price_currency)}</span></p>
-                      <p>Received: <span className="font-medium text-slate-800">{formatNumber(row.received_qty)} {row.unit}</span></p>
-                      <p>Total: <span className="font-medium text-slate-800">{formatMoney(row.total_price, row.price_currency)}</span></p>
-                      <p>Damaged: <span className="font-medium text-slate-800">{formatNumber(row.damaged_qty)} {row.unit}</span></p>
-                      <p>Short: <span className="font-medium text-slate-800">{formatNumber(row.short_qty)} {row.unit}</span></p>
-                    </div>
-                  </article>
-                ))}
-              </div>
-
-              <div className="hidden overflow-x-auto md:block">
-                <table className="min-w-full divide-y divide-slate-200 text-sm">
-                  <thead className="bg-slate-50">
-                    <tr>
-                      {["Order", "Material", "Article", "Category", "Color", "Size", "CTN", "QTY/CTN", "Qty", "Unit", "Rate", "Amount", "Creditor", "Received", "Damaged", "Short", "Remaining", "Supplier", "Container", "Note", "Status"].map((heading) => (
-                        <th key={heading} className="whitespace-nowrap px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
-                          {heading}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 bg-white">
-                    {paginatedReceivedRows.map((row) => (
-                      <tr key={row.id} className="hover:bg-slate-50">
-                        <td className="whitespace-nowrap px-3 py-3 font-medium text-slate-900">{row.order_number}</td>
-                        <td className="min-w-[180px] px-3 py-3 text-slate-700">{row.material_name}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.article_code || "-"}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.category || "-"}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.color || "-"}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.size || "-"}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.carton_qty)}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.qty_per_carton)}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.ordered_qty)}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.unit}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatMoney(row.unit_price, row.price_currency)}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatMoney(row.total_price, row.price_currency)}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.creditor || "-"}</td>
-                        <td className="whitespace-nowrap px-3 py-3 font-semibold text-emerald-700">{formatNumber(row.received_qty)} {row.unit}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.damaged_qty)} {row.unit}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.short_qty)} {row.unit}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.remaining_qty)} {row.unit}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.supplier_name || "-"}</td>
-                        <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.container_number}</td>
-                        <td className="min-w-[140px] px-3 py-3 text-slate-600">{row.notes || "-"}</td>
-                        <td className="whitespace-nowrap px-3 py-3">
-                          <StatusBadge tone={row.remaining_qty > 0 ? "warning" : "success"}>{row.status}</StatusBadge>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              {receivedPageCount > 1 ? (
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4">
-                  <p className="text-sm text-slate-500">
-                    Showing {formatNumber(paginatedReceivedRows.length)} of {formatNumber(receivedRows.length)} received rows · Page {formatNumber(receivedPage)} of {formatNumber(receivedPageCount)}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => setReceivedRowsPage((page) => Math.max(1, page - 1))}
-                      disabled={receivedPage <= 1}
-                    >
-                      Previous
-                    </Button>
-                    {receivedPageNumbers.map((page, index) => {
-                      const previousPage = receivedPageNumbers[index - 1];
-                      const showGap = previousPage && page - previousPage > 1;
-
-                      return (
-                        <div key={page} className="flex items-center gap-2">
-                          {showGap ? <span className="text-sm text-slate-400">...</span> : null}
-                          <button
-                            type="button"
-                            onClick={() => setReceivedRowsPage(page)}
-                            className={`h-9 min-w-9 rounded-xl px-3 text-sm font-semibold transition ${
-                              page === receivedPage
-                                ? "bg-indigo-600 text-white"
-                                : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-                            }`}
-                          >
-                            {page}
-                          </button>
-                        </div>
-                      );
-                    })}
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => setReceivedRowsPage((page) => Math.min(receivedPageCount, page + 1))}
-                      disabled={receivedPage >= receivedPageCount}
-                    >
-                      Next
-                    </Button>
-                  </div>
-                </div>
-              ) : receivedRows.length ? (
-                <p className="mt-4 border-t border-slate-100 pt-4 text-sm text-slate-500">
-                  Showing {formatNumber(receivedRows.length)} received row{receivedRows.length === 1 ? "" : "s"}.
-                </p>
-              ) : null}
-            </>
           ) : (
-            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-8 text-center text-sm text-slate-500">
-              No received materials yet. Use Record received on a slip first.
-            </div>
+            <SectionCard
+              title="Received materials"
+              subtitle="Items that have been marked received from import slips."
+              icon="check"
+            >
+              <div className="p-4">
+                {receivedRows.length ? (
+                  <>
+                    <div className="space-y-3 md:hidden">
+                      {paginatedReceivedRows.map((row) => (
+                        <article key={row.id} className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-semibold text-slate-900">{row.material_name}</p>
+                              <p className="mt-1 text-xs text-slate-500">
+                                {row.order_number} · {row.supplier_name || "-"}
+                              </p>
+                            </div>
+                            <StatusBadge tone={row.remaining_qty > 0 ? "warning" : "success"}>{row.status}</StatusBadge>
+                          </div>
+                          <div className="mt-3 grid grid-cols-2 gap-2 text-xs text-slate-600">
+                            <p>Article: <span className="font-medium text-slate-800">{row.article_code || "-"}</span></p>
+                            <p>Color: <span className="font-medium text-slate-800">{row.color || "-"}</span></p>
+                            <p>Size: <span className="font-medium text-slate-800">{row.size || "-"}</span></p>
+                            <p>Ordered: <span className="font-medium text-slate-800">{formatNumber(row.ordered_qty)} {row.unit}</span></p>
+                            <p>CTN: <span className="font-medium text-slate-800">{formatNumber(row.carton_qty)}</span></p>
+                            <p>Price: <span className="font-medium text-slate-800">{formatMoney(row.unit_price, row.price_currency)}</span></p>
+                            <p>Received: <span className="font-medium text-slate-800">{formatNumber(row.received_qty)} {row.unit}</span></p>
+                            <p>Total: <span className="font-medium text-slate-800">{formatMoney(row.total_price, row.price_currency)}</span></p>
+                            <p>Damaged: <span className="font-medium text-slate-800">{formatNumber(row.damaged_qty)} {row.unit}</span></p>
+                            <p>Short: <span className="font-medium text-slate-800">{formatNumber(row.short_qty)} {row.unit}</span></p>
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+
+                    <div className="hidden overflow-x-auto md:block">
+                      <table className="min-w-full divide-y divide-slate-200 text-sm">
+                        <thead className="bg-slate-50">
+                          <tr>
+                            {["Order", "Material", "Article", "Category", "Color", "Size", "CTN", "QTY/CTN", "Qty", "Unit", "Rate", "Amount", "Creditor", "Received", "Damaged", "Short", "Remaining", "Supplier", "Container", "Note", "Status"].map((heading) => (
+                              <th key={heading} className="whitespace-nowrap px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                                {heading}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 bg-white">
+                          {paginatedReceivedRows.map((row) => (
+                            <tr key={row.id} className="hover:bg-slate-50">
+                              <td className="whitespace-nowrap px-3 py-3 font-medium text-slate-900">{row.order_number}</td>
+                              <td className="min-w-[180px] px-3 py-3 text-slate-700">{row.material_name}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.article_code || "-"}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.category || "-"}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.color || "-"}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.size || "-"}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.carton_qty)}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.qty_per_carton)}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.ordered_qty)}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.unit}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatMoney(row.unit_price, row.price_currency)}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatMoney(row.total_price, row.price_currency)}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.creditor || "-"}</td>
+                              <td className="whitespace-nowrap px-3 py-3 font-semibold text-emerald-700">{formatNumber(row.received_qty)} {row.unit}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.damaged_qty)} {row.unit}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.short_qty)} {row.unit}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatNumber(row.remaining_qty)} {row.unit}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.supplier_name || "-"}</td>
+                              <td className="whitespace-nowrap px-3 py-3 text-slate-600">{row.container_number}</td>
+                              <td className="min-w-[140px] px-3 py-3 text-slate-600">{row.notes || "-"}</td>
+                              <td className="whitespace-nowrap px-3 py-3">
+                                <StatusBadge tone={row.remaining_qty > 0 ? "warning" : "success"}>{row.status}</StatusBadge>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {receivedPageCount > 1 ? (
+                      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4">
+                        <p className="text-sm text-slate-500">
+                          Showing {formatNumber(paginatedReceivedRows.length)} of {formatNumber(receivedRows.length)} received rows · Page {formatNumber(receivedPage)} of {formatNumber(receivedPageCount)}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => setReceivedRowsPage((page) => Math.max(1, page - 1))}
+                            disabled={receivedPage <= 1}
+                          >
+                            Previous
+                          </Button>
+                          {receivedPageNumbers.map((page, index) => {
+                            const previousPage = receivedPageNumbers[index - 1];
+                            const showGap = previousPage && page - previousPage > 1;
+
+                            return (
+                              <div key={page} className="flex items-center gap-2">
+                                {showGap ? <span className="text-sm text-slate-400">...</span> : null}
+                                <button
+                                  type="button"
+                                  onClick={() => setReceivedRowsPage(page)}
+                                  className={`h-9 min-w-9 rounded-xl px-3 text-sm font-semibold transition ${
+                                    page === receivedPage
+                                      ? "bg-indigo-600 text-white"
+                                      : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                                  }`}
+                                >
+                                  {page}
+                                </button>
+                              </div>
+                            );
+                          })}
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => setReceivedRowsPage((page) => Math.min(receivedPageCount, page + 1))}
+                            disabled={receivedPage >= receivedPageCount}
+                          >
+                            Next
+                          </Button>
+                        </div>
+                      </div>
+                    ) : receivedRows.length ? (
+                      <p className="mt-4 border-t border-slate-100 pt-4 text-sm text-slate-500">
+                        Showing {formatNumber(receivedRows.length)} received row{receivedRows.length === 1 ? "" : "s"}.
+                      </p>
+                    ) : null}
+                  </>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-8 text-center text-sm text-slate-500">
+                    No received materials yet. Use Record received on a slip first.
+                  </div>
+                )}
+              </div>
+            </SectionCard>
           )}
         </div>
-      </SectionCard>
+      )}
 
       {viewingOrder ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm">
@@ -1520,6 +1845,12 @@ export default function ImportTrackingPage() {
             </div>
 
             <div className="max-h-[72vh] overflow-auto p-4">
+              {viewingOrder.notes && (
+                <details className="mb-4 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
+                  <summary className="cursor-pointer font-medium">Slip notes</summary>
+                  <p className="mt-2 whitespace-pre-wrap break-words">{viewingOrder.notes}</p>
+                </details>
+              )}
               <div className="space-y-3 md:hidden">
                 {paginatedViewingItems.map((item) => {
                   const itemStatus = getItemStockStatus(item);
@@ -1538,6 +1869,8 @@ export default function ImportTrackingPage() {
                       </div>
                       <div className="mt-3 grid grid-cols-2 gap-2 text-xs text-slate-600">
                         <p>Ordered: <span className="font-medium text-slate-800">{formatNumber(item.ordered_qty)} {item.unit || ""}</span></p>
+                        {item.weight_per_carton_kg != null && <p>Weight / CTN: <strong>{formatWeight(item.weight_per_carton_kg)}</strong></p>}
+                        {item.total_weight_kg != null && <p>Total weight: <strong>{formatWeight(item.total_weight_kg)}</strong></p>}
                         <p>Size: <span className="font-medium text-slate-800">{item.size || "-"}</span></p>
                         <p>CTN: <span className="font-medium text-slate-800">{formatNumber(item.carton_qty || 0)}</span></p>
                         <p>QTY/CTN: <span className="font-medium text-slate-800">{formatNumber(item.qty_per_carton || 0)}</span></p>
@@ -1589,7 +1922,7 @@ export default function ImportTrackingPage() {
                 <table className="min-w-full divide-y divide-slate-200 text-sm">
                   <thead className="bg-slate-50">
                     <tr>
-                      {["Material", "Article", "Category", "Color", "Size", "CTN", "QTY/CTN", "Qty", "Unit", "Rate", "Amount", "Creditor", "Note", "Received", "Damaged", "Short", "Remaining", "Status", "Material Link", "Action"].map((heading) => (
+                      {["Material", "Article", "Category", "Color", "Size", "CTN", "QTY/CTN", "Qty", "Unit", "Rate", "Amount", "Weight / CTN", "Total weight", "Creditor", "Note", "Received", "Damaged", "Short", "Remaining", "Status", "Material Link", "Action"].map((heading) => (
                         <th key={heading} className="whitespace-nowrap px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
                           {heading}
                         </th>
@@ -1616,6 +1949,8 @@ export default function ImportTrackingPage() {
                           <td className="whitespace-nowrap px-3 py-3 text-slate-600">{item.unit || ""}</td>
                           <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatMoney(item.unit_price || 0, item.price_currency)}</td>
                           <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatMoney(Number(item.ordered_qty || 0) * Number(item.unit_price || 0), item.price_currency)}</td>
+                          <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatWeight(item.weight_per_carton_kg)}</td>
+                          <td className="whitespace-nowrap px-3 py-3 text-slate-600">{formatWeight(item.total_weight_kg)}</td>
                           <td className="whitespace-nowrap px-3 py-3 text-slate-600">{item.creditor || "-"}</td>
                           <td className="min-w-[120px] px-3 py-3 text-slate-600">{item.notes || "-"}</td>
                           <td className="whitespace-nowrap px-3 py-3 font-semibold text-emerald-700">{formatNumber(item.received_qty || 0)} {item.unit || ""}</td>

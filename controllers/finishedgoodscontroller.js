@@ -1455,8 +1455,8 @@ const getOfferAllocationHistory = async (req, res, next) => {
                 COALESCE(campaign.stock_quantity_snapshot, 0) AS offer_starting_pairs,
                 COALESCE(campaign.pairs_per_carton_snapshot, MAX(item.offer_pairs_per_carton_snapshot), MAX(product.inner_boxes_per_outer_box)) AS pairs_per_carton,
                 SUM(CASE WHEN orders.status = 'CANCELLED' THEN item.qty_ordered ELSE 0 END) AS cancelled_pairs,
-                SUM(CASE WHEN orders.status <> 'CANCELLED' THEN item.qty_ordered ELSE 0 END) AS ordered_pairs,
-                COUNT(DISTINCT CASE WHEN orders.status <> 'CANCELLED' THEN orders.id END) AS order_count,
+                SUM(CASE WHEN orders.status NOT IN ('CANCELLED', 'BOOKED') THEN item.qty_ordered ELSE 0 END) AS ordered_pairs,
+                COUNT(DISTINCT CASE WHEN orders.status NOT IN ('CANCELLED', 'BOOKED') THEN orders.id END) AS order_count,
                 MIN(orders.created_at) AS first_order_at,
                 MAX(orders.created_at) AS last_order_at
          FROM order_items item
@@ -1669,7 +1669,7 @@ const setOffer = async (req, res, next) => {
          JOIN orders o ON o.id = oi.order_id
          WHERE oi.offer_campaign_id = ?
            AND oi.ordered_from_offer = 1
-           AND o.status <> 'CANCELLED'
+           AND o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY o.created_by`,
         [offerCampaignId]
       );
@@ -1931,7 +1931,7 @@ const transferOfferBalance = async (req, res, next) => {
          AND oi.finished_good_id = ?
          AND oi.ordered_from_offer = 1
          AND o.created_by = ?
-         AND o.status <> 'CANCELLED'`,
+         AND o.status NOT IN ('CANCELLED', 'BOOKED')`,
       [campaignId, finishedGoodId, sourceUserId]
     );
     const sourceAssignedBefore = Number(sourceTarget.display_quantity || 0);

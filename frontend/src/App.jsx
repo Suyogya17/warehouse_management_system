@@ -26,6 +26,7 @@ const OrdersPage = lazy(() => import("./pages/OrdersPage"));
 const LoginPage = lazy(() => import("./pages/LoginPage"));
 const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
 const CustomerOrdersPage = lazy(() => import("./pages/Users/CustomerOrdersPage"));
+const OrderBookingsPage = lazy(() => import("./pages/OrderBookingsPage"));
 const ElderFinishedPage = lazy(() => import("./pages/Elder/ElderFinishedPage"));
 const StockPage = lazy(() => import("./pages/StockPage"));
 const WareHousePage = lazy(() => import("./pages/WareHousePage"));
@@ -170,6 +171,22 @@ export default function App() {
           }
         />
 
+        <Route
+          path="stock-bookings"
+          element={
+            <ProtectedRoute roles={["ADMIN", "CO_ADMIN"]}>
+              {withSuspense(<OrderBookingsPage admin />)}
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="my-bookings"
+          element={
+            <ProtectedRoute roles={["USER"]}>
+              {withSuspense(<OrderBookingsPage />)}
+            </ProtectedRoute>
+          }
+        />
         <Route
           path="take-order"
           element={

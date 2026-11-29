@@ -109,7 +109,7 @@ const getSupport = async (req, res, next) => {
            SELECT oi.finished_good_id, SUM(oi.qty_ordered) AS ordered_last_30_days
            FROM order_items oi
            JOIN orders o ON o.id = oi.order_id
-           WHERE o.status <> 'CANCELLED'
+           WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
              AND o.created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)
            GROUP BY oi.finished_good_id
          ) order_30 ON order_30.finished_good_id = fg.id
@@ -117,7 +117,7 @@ const getSupport = async (req, res, next) => {
            SELECT oi.finished_good_id, SUM(oi.qty_ordered) AS ordered_last_90_days
            FROM order_items oi
            JOIN orders o ON o.id = oi.order_id
-           WHERE o.status <> 'CANCELLED'
+           WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
              AND o.created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY)
            GROUP BY oi.finished_good_id
          ) order_90 ON order_90.finished_good_id = fg.id
@@ -131,7 +131,7 @@ const getSupport = async (req, res, next) => {
            SELECT oi.finished_good_id, MAX(o.created_at) AS last_order_at
            FROM order_items oi
            JOIN orders o ON o.id = oi.order_id
-           WHERE o.status <> 'CANCELLED'
+           WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
            GROUP BY oi.finished_good_id
          ) last_order ON last_order.finished_good_id = fg.id
          ORDER BY fg.article_code, fg.color, fg.size`,
@@ -273,7 +273,8 @@ const getDashboard = async (req, res, next) => {
       run(
         `SELECT COUNT(*) AS total_orders
          FROM orders
-         WHERE created_at >= DATE_FORMAT(CURRENT_DATE(), '%Y-%m-01')`
+         WHERE created_at >= DATE_FORMAT(CURRENT_DATE(), '%Y-%m-01')
+           AND status <> 'BOOKED'`
       ),
       run(
         `SELECT COALESCE(SUM(${activeReservationExpression}), 0) AS total_quantity
@@ -296,7 +297,7 @@ const getDashboard = async (req, res, next) => {
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
          JOIN finished_goods fg ON fg.id = oi.finished_good_id
-         WHERE o.status <> 'CANCELLED'
+         WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY fg.id, fg.name, fg.article_code, fg.color, fg.size, fg.unit
          ORDER BY total_quantity DESC
          LIMIT 10`
@@ -310,7 +311,7 @@ const getDashboard = async (req, res, next) => {
          FROM orders o
          LEFT JOIN order_items oi ON oi.order_id = o.id
          LEFT JOIN users u ON u.id = o.created_by
-         WHERE o.status <> 'CANCELLED'
+         WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY o.created_by, u.name, u.email
          ORDER BY total_quantity DESC
          LIMIT 10`
@@ -487,7 +488,7 @@ const getInventory = async (req, res, next) => {
                 COALESCE(stock.quantity, 0) AS quantity,
                 MAX(o.created_at) AS last_order_at,
                 COALESCE(SUM(CASE WHEN o.created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY)
-                                  AND o.status <> 'CANCELLED'
+                                  AND o.status NOT IN ('CANCELLED', 'BOOKED')
                                   THEN oi.qty_ordered ELSE 0 END), 0) AS ordered_last_90_days,
                 COALESCE(active_orders.reserved_quantity, 0) AS reserved_quantity,
                 CASE
@@ -525,7 +526,7 @@ const getInventory = async (req, res, next) => {
       : `SELECT fg.id, fg.name, fg.article_code, fg.color, fg.size, fg.unit, fg.quantity,
                 MAX(o.created_at) AS last_order_at,
                 COALESCE(SUM(CASE WHEN o.created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY)
-                                  AND o.status <> 'CANCELLED'
+                                  AND o.status NOT IN ('CANCELLED', 'BOOKED')
                                   THEN oi.qty_ordered ELSE 0 END), 0) AS ordered_last_90_days,
                 COALESCE(active_orders.reserved_quantity, 0) AS reserved_quantity,
                 CASE
@@ -772,7 +773,7 @@ const getSales = async (req, res, next) => {
          FROM orders o
          LEFT JOIN order_items oi ON oi.order_id = o.id
          WHERE o.created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
-           AND o.status <> 'CANCELLED'
+           AND o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY DATE_FORMAT(o.created_at, '%Y-%m')
          ORDER BY month`
       ),
@@ -783,7 +784,7 @@ const getSales = async (req, res, next) => {
          FROM orders o
          LEFT JOIN order_items oi ON oi.order_id = o.id
          WHERE o.created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY)
-           AND o.status <> 'CANCELLED'
+           AND o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY DATE_FORMAT(o.created_at, '%Y-%m-%d')
          ORDER BY day`
       ),
@@ -794,7 +795,7 @@ const getSales = async (req, res, next) => {
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
          JOIN finished_goods fg ON fg.id = oi.finished_good_id
-         WHERE o.status <> 'CANCELLED'
+         WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY fg.id, fg.name, fg.article_code, fg.color, fg.size, fg.unit
          ORDER BY total_quantity DESC
          LIMIT 20`
@@ -812,12 +813,12 @@ const getSales = async (req, res, next) => {
            SELECT oi2.finished_good_id
            FROM order_items oi2
            JOIN orders o2 ON o2.id = oi2.order_id
-           WHERE o2.status <> 'CANCELLED'
+           WHERE o2.status NOT IN ('CANCELLED', 'BOOKED')
            GROUP BY oi2.finished_good_id
            ORDER BY COALESCE(SUM(oi2.qty_ordered), 0) DESC
            LIMIT 20
          ) top_products ON top_products.finished_good_id = oi.finished_good_id
-         WHERE o.status <> 'CANCELLED'
+         WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
            AND o.created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL 180 DAY)
          GROUP BY fg.id, fg.name, fg.article_code, fg.color, fg.size, fg.unit, DATE_FORMAT(o.created_at, '%Y-%m-%d')
          ORDER BY fg.id, day`
@@ -826,6 +827,7 @@ const getSales = async (req, res, next) => {
         `SELECT status,
                 COUNT(*) AS order_count
          FROM orders
+         WHERE status <> 'BOOKED'
          GROUP BY status
          ORDER BY order_count DESC`
       ),
@@ -841,9 +843,9 @@ const getSales = async (req, res, next) => {
       ),
       run(
         `SELECT fg.id, fg.name, fg.article_code, fg.sole_code, fg.color, fg.size, fg.unit,
-                COALESCE(SUM(CASE WHEN o.status <> 'CANCELLED' THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
-                COUNT(DISTINCT CASE WHEN o.status <> 'CANCELLED' THEN o.id END) AS order_count,
-                MAX(CASE WHEN o.status <> 'CANCELLED' THEN o.created_at END) AS last_order_at
+                COALESCE(SUM(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
+                COUNT(DISTINCT CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.id END) AS order_count,
+                MAX(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.created_at END) AS last_order_at
          FROM finished_goods fg
          LEFT JOIN order_items oi ON oi.finished_good_id = fg.id
          LEFT JOIN orders o ON o.id = oi.order_id
@@ -859,7 +861,7 @@ const getSales = async (req, res, next) => {
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
          JOIN finished_goods fg ON fg.id = oi.finished_good_id
-         WHERE o.status <> 'CANCELLED'
+         WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY COALESCE(NULLIF(TRIM(fg.sole_code), ''), 'Unassigned')
          ORDER BY total_quantity DESC`
       ),
@@ -920,13 +922,13 @@ const getProductSales = async (req, res, next) => {
       run(
         `SELECT fg.id, fg.name, fg.article_code, fg.sole_code, fg.color, fg.size, fg.unit,
                 fg.quantity AS current_stock,
-                COALESCE(SUM(CASE WHEN o.status <> 'CANCELLED' THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
-                COUNT(DISTINCT CASE WHEN o.status <> 'CANCELLED' THEN o.id END) AS order_count,
+                COALESCE(SUM(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
+                COUNT(DISTINCT CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.id END) AS order_count,
                 COALESCE(SUM(CASE WHEN o.status = 'DELIVERED' THEN oi.qty_ordered ELSE 0 END), 0) AS delivered_quantity,
                 COALESCE(SUM(CASE WHEN o.status IN ('PENDING', 'CONFIRMED', 'PACKED') THEN oi.qty_ordered ELSE 0 END), 0) AS active_quantity,
                 COALESCE(SUM(CASE WHEN ${genuineCancellationCondition} THEN oi.qty_ordered ELSE 0 END), 0) AS cancelled_quantity,
                 COALESCE(SUM(CASE WHEN ${duplicateCancellationCondition} THEN oi.qty_ordered ELSE 0 END), 0) AS duplicate_cancelled_quantity,
-                MAX(CASE WHEN o.status <> 'CANCELLED' THEN o.created_at END) AS last_order_at
+                MAX(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.created_at END) AS last_order_at
          FROM finished_goods fg
          LEFT JOIN order_items oi ON oi.finished_good_id = fg.id
          LEFT JOIN orders o ON o.id = oi.order_id
@@ -942,7 +944,7 @@ const getProductSales = async (req, res, next) => {
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
          WHERE oi.finished_good_id = ?
-           AND o.status <> 'CANCELLED'
+           AND o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY DATE_FORMAT(o.created_at, '%Y-%m-%d')
          ORDER BY day`,
         [productId]
@@ -954,6 +956,7 @@ const getProductSales = async (req, res, next) => {
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
          WHERE oi.finished_good_id = ?
+           AND o.status <> 'BOOKED'
          GROUP BY o.status
          ORDER BY total_quantity DESC`,
         [productId]
@@ -1021,7 +1024,7 @@ const getDealers = async (req, res, next) => {
          FROM orders o
          LEFT JOIN order_items oi ON oi.order_id = o.id
          LEFT JOIN users u ON u.id = o.created_by
-         WHERE o.status <> 'CANCELLED'
+         WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY o.created_by, u.name, u.email
          ORDER BY total_quantity DESC
          LIMIT 20`
@@ -1035,7 +1038,7 @@ const getDealers = async (req, res, next) => {
          FROM orders o
          LEFT JOIN order_items oi ON oi.order_id = o.id
          LEFT JOIN users u ON u.id = o.created_by
-         WHERE o.status <> 'CANCELLED'
+         WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY o.created_by, u.name, u.email
          ORDER BY order_count DESC, total_quantity DESC
          LIMIT 20`
@@ -1048,6 +1051,7 @@ const getDealers = async (req, res, next) => {
          FROM orders o
          LEFT JOIN order_items oi ON oi.order_id = o.id
          LEFT JOIN users u ON u.id = o.created_by
+         WHERE o.status <> 'BOOKED'
          GROUP BY o.created_by, u.name, ${analyticsOrderStatus}
          ORDER BY dealer_name, order_count DESC`
       ),
@@ -1060,7 +1064,7 @@ const getDealers = async (req, res, next) => {
          LEFT JOIN order_items oi ON oi.order_id = o.id
          LEFT JOIN users u ON u.id = o.created_by
          WHERE o.created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
-           AND o.status <> 'CANCELLED'
+           AND o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY DATE_FORMAT(o.created_at, '%Y-%m'), o.created_by, u.name
          ORDER BY month, total_quantity DESC`
       ),
@@ -1073,7 +1077,7 @@ const getDealers = async (req, res, next) => {
          FROM orders o
          LEFT JOIN order_items oi ON oi.order_id = o.id
          LEFT JOIN users u ON u.id = o.created_by
-         WHERE o.status <> 'CANCELLED'
+         WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
          GROUP BY o.created_by, u.name, o.customer_name, o.customer_phone
          ORDER BY dealer_name, total_quantity DESC
          LIMIT 50`
@@ -1084,9 +1088,9 @@ const getDealers = async (req, res, next) => {
                 u.email AS dealer_email,
                 u.role AS dealer_role,
                 COUNT(DISTINCT o.customer_name) AS customer_count,
-                COUNT(DISTINCT CASE WHEN o.status <> 'CANCELLED' THEN o.id END) AS order_count,
-                COALESCE(SUM(CASE WHEN o.status <> 'CANCELLED' THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
-                MAX(CASE WHEN o.status <> 'CANCELLED' THEN o.created_at END) AS last_order_at
+                COUNT(DISTINCT CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.id END) AS order_count,
+                COALESCE(SUM(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
+                MAX(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.created_at END) AS last_order_at
          FROM orders o
          LEFT JOIN order_items oi ON oi.order_id = o.id
          LEFT JOIN users u ON u.id = o.created_by
@@ -1101,9 +1105,9 @@ const getDealers = async (req, res, next) => {
                   u.email AS dealer_email,
                   u.role AS dealer_role,
                   COUNT(DISTINCT o.customer_name) AS customer_count,
-                  COUNT(DISTINCT CASE WHEN o.status <> 'CANCELLED' THEN o.id END) AS order_count,
-                  COALESCE(SUM(CASE WHEN o.status <> 'CANCELLED' THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
-                  MAX(CASE WHEN o.status <> 'CANCELLED' THEN o.created_at END) AS last_order_at
+                  COUNT(DISTINCT CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.id END) AS order_count,
+                  COALESCE(SUM(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
+                  MAX(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.created_at END) AS last_order_at
            FROM orders o
            JOIN order_items oi ON oi.order_id = o.id
            LEFT JOIN users u ON u.id = o.created_by
@@ -1217,13 +1221,13 @@ const getDealerDetail = async (req, res, next) => {
       accountSearchTerms,
     ] = await Promise.all([
       run(
-        `SELECT COUNT(DISTINCT CASE WHEN o.status <> 'CANCELLED' THEN o.id END) AS order_count,
+        `SELECT COUNT(DISTINCT CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.id END) AS order_count,
                 COUNT(DISTINCT CASE WHEN ${genuineCancellationCondition} THEN o.id END) AS cancelled_order_count,
                 COUNT(DISTINCT CASE WHEN ${duplicateCancellationCondition} THEN o.id END) AS duplicate_order_count,
-                COALESCE(SUM(CASE WHEN o.status <> 'CANCELLED' THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
+                COALESCE(SUM(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
                 COALESCE(SUM(CASE WHEN ${genuineCancellationCondition} THEN oi.qty_ordered ELSE 0 END), 0) AS cancelled_quantity,
                 COALESCE(SUM(CASE WHEN ${duplicateCancellationCondition} THEN oi.qty_ordered ELSE 0 END), 0) AS duplicate_cancelled_quantity,
-                MAX(CASE WHEN o.status <> 'CANCELLED' THEN o.created_at END) AS last_order_at
+                MAX(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.created_at END) AS last_order_at
          FROM orders o
          LEFT JOIN order_items oi ON oi.order_id = o.id
          WHERE ${dealerMatch}
@@ -1238,7 +1242,7 @@ const getDealerDetail = async (req, res, next) => {
          LEFT JOIN order_items oi ON oi.order_id = o.id
          WHERE ${dealerMatch}
            ${offerItemCondition}
-           AND o.status <> 'CANCELLED'
+           AND o.status NOT IN ('CANCELLED', 'BOOKED')
            AND o.created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
          GROUP BY DATE_FORMAT(o.created_at, '%Y-%m')
          ORDER BY month`,
@@ -1264,11 +1268,11 @@ const getDealerDetail = async (req, res, next) => {
          FROM finished_goods fg
          LEFT JOIN (
            SELECT oi.finished_good_id,
-                  COALESCE(SUM(CASE WHEN o.status <> 'CANCELLED' THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
-                  COUNT(DISTINCT CASE WHEN o.status <> 'CANCELLED' THEN o.id END) AS order_count,
+                  COALESCE(SUM(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
+                  COUNT(DISTINCT CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.id END) AS order_count,
                   COUNT(DISTINCT o.id) AS historical_order_count,
                   COALESCE(SUM(CASE WHEN ${genuineCancellationCondition} THEN oi.qty_ordered ELSE 0 END), 0) AS cancelled_quantity,
-                  MAX(CASE WHEN o.status <> 'CANCELLED' THEN o.created_at END) AS last_order_at,
+                  MAX(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.created_at END) AS last_order_at,
                   ${supportsOfferSnapshots && supportsOfferQuantitySnapshot
                     ? "MAX(CASE WHEN COALESCE(oi.ordered_from_offer, 0) = 1 THEN oi.offer_display_quantity END)"
                     : "NULL"} AS assigned_quantity
@@ -1284,7 +1288,7 @@ const getDealerDetail = async (req, res, next) => {
                   COUNT(DISTINCT o.id) AS global_order_count
            FROM order_items oi
            JOIN orders o ON o.id = oi.order_id
-           WHERE o.status <> 'CANCELLED'
+           WHERE o.status NOT IN ('CANCELLED', 'BOOKED')
              ${offerItemCondition}
            GROUP BY oi.finished_good_id
          ) global_sales ON global_sales.finished_good_id = fg.id
@@ -1303,11 +1307,11 @@ const getDealerDetail = async (req, res, next) => {
       run(
         `SELECT TRIM(o.customer_name) AS customer_name,
                 MAX(NULLIF(TRIM(o.customer_phone), '')) AS customer_phone,
-                COUNT(DISTINCT CASE WHEN o.status <> 'CANCELLED' THEN o.id END) AS order_count,
-                COALESCE(SUM(CASE WHEN o.status <> 'CANCELLED' THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
+                COUNT(DISTINCT CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.id END) AS order_count,
+                COALESCE(SUM(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN oi.qty_ordered ELSE 0 END), 0) AS total_quantity,
                 COALESCE(SUM(CASE WHEN ${genuineCancellationCondition} THEN oi.qty_ordered ELSE 0 END), 0) AS cancelled_quantity,
                 COALESCE(SUM(CASE WHEN ${duplicateCancellationCondition} THEN oi.qty_ordered ELSE 0 END), 0) AS duplicate_cancelled_quantity,
-                MAX(CASE WHEN o.status <> 'CANCELLED' THEN o.created_at END) AS last_order_at
+                MAX(CASE WHEN o.status NOT IN ('CANCELLED', 'BOOKED') THEN o.created_at END) AS last_order_at
          FROM orders o
          LEFT JOIN order_items oi ON oi.order_id = o.id
          WHERE ${dealerMatch}
@@ -1341,7 +1345,7 @@ const getDealerDetail = async (req, res, next) => {
              ) interest
              JOIN finished_goods fg ON fg.id = interest.finished_good_id
              LEFT JOIN orders o ON o.created_by = ?
-               AND o.status <> 'CANCELLED'
+               AND o.status NOT IN ('CANCELLED', 'BOOKED')
                AND o.created_at >= interest.first_interested_at
              LEFT JOIN order_items oi ON oi.order_id = o.id
                AND oi.finished_good_id = interest.finished_good_id
@@ -1589,6 +1593,7 @@ const getDealerProductOrders = async (req, res, next) => {
        JOIN order_items oi ON oi.order_id = o.id
        WHERE o.created_by = ?
          AND oi.finished_good_id = ?
+         AND o.status <> 'BOOKED'
          ${offerCondition}
        ORDER BY o.created_at DESC, o.id DESC
        LIMIT 200`,

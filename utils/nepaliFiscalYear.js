@@ -28,26 +28,26 @@ const getNepaliFiscalMeta = (value = new Date()) => {
   };
 };
 
-const getSupportedFiscalColumns = async (tableName) => {
+const getSupportedFiscalColumns = async (tableName, execute) => {
   const checks = await Promise.all(
     FISCAL_COLUMNS.map(async (column) => ({
       column,
-      supported: await hasColumn(tableName, column),
+      supported: await hasColumn(tableName, column, execute),
     }))
   );
 
   return checks.filter((check) => check.supported).map((check) => check.column);
 };
 
-const appendFiscalInsertFields = async (tableName, columns, values, date = new Date()) => {
-  const supportedColumns = await getSupportedFiscalColumns(tableName);
+const appendFiscalInsertFields = async (tableName, columns, values, date = new Date(), execute) => {
+  const supportedColumns = await getSupportedFiscalColumns(tableName, execute);
   if (!supportedColumns.length) {
     return { columns, values };
   }
 
   const meta = getNepaliFiscalMeta(date);
   const fiscalYear = supportedColumns.includes("fiscal_year_id")
-    ? await getFiscalYearForDate(date)
+    ? await getFiscalYearForDate(date, execute)
     : null;
   if (supportedColumns.includes("fiscal_year_id") && !fiscalYear) {
     throw Object.assign(
