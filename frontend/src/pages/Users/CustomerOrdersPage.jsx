@@ -1140,7 +1140,9 @@ export default function UserOrderPage() {
                     <div className="space-y-1">
                       <StatusBadge tone={statusTone[row.status]}>{row.status === "BOOKED" ? "Converted to booking" : row.status}</StatusBadge>
                       {row.stock_booking_id && (
-                        <Link className="block text-xs font-semibold text-indigo-700 underline" to="/my-bookings">Booking #{row.stock_booking_id}</Link>
+                        row.stock_booking_deleted
+                          ? <span className="block text-xs text-slate-600">Deleted booking #{row.stock_booking_id}</span>
+                          : <Link className="block text-xs font-semibold text-indigo-700 underline" to="/my-bookings">Booking #{row.stock_booking_id}</Link>
                       )}
                     </div>
                   ),

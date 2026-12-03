@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import Select from "react-select";
 import Button from "../components/Button";
+import DataTable from "../components/DataTable";
 import { Field, TextInput } from "../components/Field";
 import PageHeader from "../components/PageHeader";
+import SectionCard from "../components/SectionCard";
 import StatusBadge from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { announceDataRefresh } from "../hooks/useDataRefresh";
@@ -13,11 +15,33 @@ import { formatNumber } from "../utils/format";
 
 const tone = { ACTIVE: "success", EXPIRED: "neutral", CONVERTED: "info", CANCELLED: "danger" };
 const stage = { ACTIVE: "Active", EXPIRED: "Expired", CONVERTED: "Order placed", CANCELLED: "Cancelled" };
+const bookingStatusFilters = [
+  { value: "ALL", label: "All bookings" },
+  { value: "ACTIVE", label: stage.ACTIVE },
+  { value: "CONVERTED", label: stage.CONVERTED },
+  { value: "EXPIRED", label: stage.EXPIRED },
+  { value: "CANCELLED", label: stage.CANCELLED },
+];
+const staffStatusFilters = [
+  ...bookingStatusFilters,
+  { value: "EXTENSION_REQUESTS", label: "Extension requests" },
+];
 
 const extensionMessages = {
   REQUESTED: "Extension requested. The current expiry stays in effect while you wait.",
   APPROVED: "24-hour extension approved.",
   DECLINED: "Extension declined. The original expiry still applies.",
+};
+const extensionStatus = { REQUESTED: "Pending", APPROVED: "Approved", DECLINED: "Declined" };
+const needsExtensionDecision = (booking) => booking.status === "ACTIVE" && booking.extension_status === "REQUESTED";
+const extensionLabel = (booking) => {
+  if (booking.extension_status === "REQUESTED" && !needsExtensionDecision(booking)) return "Request closed";
+  return extensionStatus[booking.extension_status];
+};
+const matchesBookingFilter = (booking, filter) => {
+  if (filter === "ALL") return true;
+  if (filter === "EXTENSION_REQUESTS") return needsExtensionDecision(booking);
+  return booking.status === filter;
 };
 
 const cartonSize = (product) => Number(product.inner_boxes_per_outer_box || 0);
@@ -28,7 +52,7 @@ const lineQuantity = (line) => {
 
 function BookingItems({ items }) {
   return (
-    <ul className="divide-y divide-slate-100 border-y border-slate-100 py-1">
+    <ul className="divide-y divide-slate-100">
       {items.map((item) => (
         <li key={item.finished_good_id} className="flex flex-wrap justify-between gap-1 px-1 py-2.5 text-sm">
           <span className="font-medium text-slate-900">{bookingProductLabel(item)}</span>
@@ -39,8 +63,161 @@ function BookingItems({ items }) {
   );
 }
 
+const orderReferences = (booking) => [
+  booking.source_order_id && `Converted from order #${booking.source_order_id}`,
+  booking.converted_order_id && `Order #${booking.converted_order_id}`,
+].filter(Boolean);
+
+const bookingItemsText = (booking) => booking.items
+  .map((item) => `FG #${item.finished_good_id} · ${bookingProductLabel(item)} · ${lineQuantity(item)}`)
+  .join("\n");
+
+const bookingTotals = (booking) => booking.items.reduce((total, item) => {
+  const size = cartonSize(item);
+  const pairs = Number(item.qty_pairs);
+  return { pairs: total.pairs + pairs, cartons: total.cartons + (size > 0 ? pairs / size : 0) };
+}, { pairs: 0, cartons: 0 });
+
+function BookingHistoryTable({ bookings, loading, loadError, staff, renderActions }) {
+  const [statusFilter, setStatusFilter] = useState("ALL");
+  const rows = useMemo(
+    () => bookings.filter((booking) => matchesBookingFilter(booking, statusFilter)),
+    [bookings, statusFilter]
+  );
+  const filters = staff ? staffStatusFilters : bookingStatusFilters;
+  const actionsColumn = {
+    key: "actions",
+    label: "Actions",
+    minWidth: staff ? 150 : undefined,
+    searchable: false,
+    exportValue: () => "",
+    render: (booking) => renderActions(booking) || <span aria-label="No actions available">—</span>,
+  };
+
+  return (
+    <SectionCard title="Booking history" subtitle={staff ? "Search by customer, booking, product, or linked order." : "Search your bookings or filter by status."} icon="orders">
+      {loading && !bookings.length ? (
+        <p role="status" className="py-10 text-center text-slate-500">Loading bookings…</p>
+      ) : !loadError || bookings.length > 0 ? (
+        <>
+          <div className="flex flex-wrap gap-2 px-4 py-4">
+            {filters.map(({ value, label }) => {
+              const count = bookings.filter((booking) => matchesBookingFilter(booking, value)).length;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={statusFilter === value}
+                  onClick={() => setStatusFilter(value)}
+                  className={`rounded-full border px-3 py-1.5 text-xs font-bold transition ${statusFilter === value
+                    ? "border-indigo-600 bg-indigo-600 text-white"
+                    : "border-slate-200 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-700"}`}
+                >
+                  {label} ({count})
+                </button>
+              );
+            })}
+          </div>
+          <DataTable
+            columns={[
+              {
+                key: "id",
+                label: "Booking ID",
+                render: (booking) => `#${booking.id}`,
+                searchValue: (booking) => `#${booking.id}`,
+              },
+              ...(staff ? [{ key: "customer_name", label: "Customer", minWidth: 150 }] : []),
+              {
+                key: "status",
+                label: "Status",
+                render: (booking) => (
+                  <div className="space-y-1">
+                    <StatusBadge tone={tone[booking.status]}>{stage[booking.status]}</StatusBadge>
+                    {!staff && booking.status === "ACTIVE" && extensionMessages[booking.extension_status] && (
+                      <p className="text-xs leading-5 text-slate-600">{extensionMessages[booking.extension_status]}</p>
+                    )}
+                  </div>
+                ),
+                exportValue: (booking) => stage[booking.status],
+              },
+              ...(!staff ? [actionsColumn] : []),
+              {
+                key: "items",
+                label: "Items",
+                minWidth: staff ? 190 : undefined,
+                render: (booking) => <BookingItems items={booking.items} />,
+                exportValue: bookingItemsText,
+              },
+              {
+                key: "quantity",
+                label: "Quantity",
+                render: (booking) => {
+                  const { pairs, cartons } = bookingTotals(booking);
+                  return (
+                    <div className="min-w-[95px] rounded-lg bg-indigo-50 px-2.5 py-2 text-xs">
+                      <p className="font-bold text-indigo-900">{formatNumber(cartons)} CTN</p>
+                      <p className="text-indigo-700">{formatNumber(pairs)} pairs</p>
+                    </div>
+                  );
+                },
+                exportValue: (booking) => {
+                  const { pairs, cartons } = bookingTotals(booking);
+                  return `${formatNumber(cartons)} CTN / ${formatNumber(pairs)} pairs`;
+                },
+              },
+              {
+                key: "created_at",
+                label: "Created",
+                render: (booking) => formatBookingExpiry(booking.created_at),
+                exportValue: (booking) => formatBookingExpiry(booking.created_at),
+              },
+              {
+                key: "expires_at",
+                label: "Expiry",
+                render: (booking) => formatBookingExpiry(booking.expires_at),
+                exportValue: (booking) => formatBookingExpiry(booking.expires_at),
+              },
+              {
+                key: "orders",
+                label: "Related orders",
+                render: (booking) => orderReferences(booking).join(" · ") || "—",
+                exportValue: (booking) => orderReferences(booking).join(" · "),
+              },
+              ...(staff ? [{
+                key: "extension_status",
+                label: "Extension",
+                render: (booking) => {
+                  const label = extensionLabel(booking);
+                  if (!label) return "—";
+                  return (
+                    <div className="space-y-1">
+                      <span className="font-semibold">{label}</span>
+                      {booking.extension_reason && <p className="whitespace-pre-wrap text-xs text-slate-600">{booking.extension_reason}</p>}
+                    </div>
+                  );
+                },
+                exportValue: (booking) => [extensionLabel(booking), booking.extension_reason].filter(Boolean).join(" · "),
+              }, actionsColumn] : []),
+            ]}
+            rows={rows}
+            emptyTitle={bookings.length ? "No bookings with this status" : "No bookings yet"}
+            emptyDescription={bookings.length ? "Choose another status to see more bookings." : staff ? "Customer bookings will appear here." : (
+              <>Add products from <Link className="font-semibold text-indigo-700 underline" to="/finished-goods">Our Products</Link>, then choose Reserve stock next to Cart.</>
+            )}
+            exportFilename={staff ? "stock-bookings" : "my-bookings"}
+            responsiveScroll
+            wrapCells
+            minTableWidth={staff ? 1380 : 1120}
+          />
+        </>
+      ) : null}
+    </SectionCard>
+  );
+}
+
 export default function OrderBookingsPage({ admin = false }) {
-  const { token } = useAuth();
+  const { token, user } = useAuth();
+  const canDelete = admin && user?.role === "ADMIN";
   const [bookings, setBookings] = useState([]);
   const [policy, setPolicy] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -53,6 +230,8 @@ export default function OrderBookingsPage({ admin = false }) {
   const [requestingId, setRequestingId] = useState(null);
   const [reason, setReason] = useState("");
   const [now, setNow] = useState(Date.now);
+  const editorHeading = useRef(null);
+  const extensionHeading = useRef(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -71,9 +250,18 @@ export default function OrderBookingsPage({ admin = false }) {
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(timer);
-  }, []);
+    const nextExpiry = bookings.reduce((next, booking) => {
+      const expiry = Date.parse(booking.expires_at);
+      return booking.status === "ACTIVE" && expiry > now ? Math.min(next, expiry) : next;
+    }, Infinity);
+    if (!Number.isFinite(nextExpiry)) return;
+    const delay = Math.max(1, Math.min(2_147_483_647, nextExpiry - Date.now()));
+    const timer = setTimeout(() => setNow(Date.now()), delay);
+    return () => clearTimeout(timer);
+  }, [bookings, now]);
+  const editorId = editor?.id;
+  useEffect(() => { editorHeading.current?.focus(); }, [editorId]);
+  useEffect(() => { extensionHeading.current?.focus(); }, [requestingId]);
 
   const runAction = async (operation, onSuccess) => {
     if (busy) return;
@@ -128,7 +316,56 @@ export default function OrderBookingsPage({ admin = false }) {
     );
   };
 
-  const active = bookings.find((booking) => getBookingStatus(booking, now) === "ACTIVE");
+  const displayedBookings = useMemo(
+    () => bookings.map((booking) => ({ ...booking, status: getBookingStatus(booking, now) })),
+    [bookings, now]
+  );
+  const active = displayedBookings.find((booking) => booking.status === "ACTIVE");
+
+  const renderCustomerActions = (booking) => {
+    if (booking.status !== "ACTIVE") return null;
+    return (
+      <div className="grid justify-items-start gap-1.5">
+        <Link to={`/order-customer?booking=${booking.id}`} className="inline-flex min-h-9 items-center rounded-xl bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-700">Place order</Link>
+        <Button variant="secondary" size="sm" disabled={busy} onClick={() => openEditor(booking)}>Edit booking</Button>
+        {booking.extension_status === "NONE" && (
+          <Button variant="secondary" size="sm" disabled={busy} onClick={() => { setRequestingId(booking.id); setReason(""); }}>
+            Request 24 more hours
+          </Button>
+        )}
+        <Button variant="ghost" size="sm" disabled={busy} onClick={() => {
+          if (window.confirm("Cancel this booking and release all reserved stock?")) {
+            runAction(() => api.cancelBooking(booking.id, token), () => { setEditor(null); setRequestingId(null); });
+          }
+        }}>Cancel booking</Button>
+      </div>
+    );
+  };
+
+  const renderStaffActions = (booking) => {
+    if (needsExtensionDecision(booking)) {
+      return (
+        <div className="grid justify-items-start gap-1.5">
+          <Button size="sm" disabled={busy} onClick={() => runAction(() => api.decideBookingExtension(booking.id, "APPROVED", token))}>Approve 24 hours</Button>
+          <Button variant="secondary" size="sm" disabled={busy} onClick={() => runAction(() => api.decideBookingExtension(booking.id, "DECLINED", token))}>Decline</Button>
+        </div>
+      );
+    }
+
+    if (canDelete && booking.status === "CANCELLED") {
+      return (
+        <Button variant="danger" size="sm" disabled={busy} onClick={() => {
+          if (window.confirm(`Delete cancelled booking #${booking.id}? It will be removed from the booking lists.`)) {
+            runAction(
+              () => api.deleteCancelledBooking(booking.id, token),
+              () => setBookings((current) => current.filter((row) => row.id !== booking.id))
+            );
+          }
+        }}>Delete booking</Button>
+      );
+    }
+    return null;
+  };
 
   return (
     <div className="space-y-5">
@@ -144,7 +381,7 @@ export default function OrderBookingsPage({ admin = false }) {
       {!admin && editor && active?.id === editor.id && (
         <form onSubmit={save} className="space-y-4 rounded-2xl border border-indigo-200 bg-white p-4 sm:p-5">
           <div>
-            <h2 className="text-lg font-semibold text-slate-900">Edit booking #{editor.id}</h2>
+            <h2 ref={editorHeading} tabIndex={-1} className="text-lg font-semibold text-slate-900">Edit booking #{editor.id}</h2>
             <p className="text-sm text-slate-600">Expires {formatBookingExpiry(active.expires_at)}. Quantities are entered in pairs.</p>
           </div>
           <Field label="Add a product">
@@ -202,68 +439,28 @@ export default function OrderBookingsPage({ admin = false }) {
         </form>
       )}
 
-      {loading && <p role="status" className="text-sm text-slate-600">Loading bookings…</p>}
-      {!loading && !loadError && bookings.length === 0 && (
-        <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center">
-          <h2 className="font-semibold text-slate-900">No bookings yet</h2>
-          {!admin && <p className="mt-2 text-sm text-slate-600">Add products from <Link className="font-semibold text-indigo-700 underline" to="/finished-goods">Our Products</Link>, then choose Reserve stock next to Cart.</p>}
-        </div>
+      {!admin && active?.id === requestingId && active?.extension_status === "NONE" && (
+        <form className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5" onSubmit={(event) => {
+          event.preventDefault();
+          runAction(() => api.requestBookingExtension(active.id, reason, token), () => setRequestingId(null));
+        }}>
+          <h2 ref={extensionHeading} tabIndex={-1} className="text-lg font-semibold text-slate-900">Request 24 more hours for booking #{active.id}</h2>
+          <Field label="Reason for extending (optional)">
+            <TextInput value={reason} maxLength={500} onChange={(event) => setReason(event.target.value)} />
+          </Field>
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button variant="secondary" disabled={busy} onClick={() => setRequestingId(null)}>Close</Button>
+            <Button type="submit" disabled={busy}>Send request</Button>
+          </div>
+        </form>
       )}
-      <div className="space-y-3">
-        {bookings.map((booking) => {
-          const status = getBookingStatus(booking, now);
-          const isActive = status === "ACTIVE";
-          const pending = booking.extension_status === "REQUESTED";
-          return (
-            <article key={booking.id} className={`space-y-3 rounded-2xl border bg-white p-4 sm:p-5 ${isActive ? "border-indigo-200" : "border-slate-200"}`}>
-              <header className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="font-semibold text-slate-900">Booking #{booking.id}{admin && ` · ${booking.customer_name}`}</h2>
-                  {(isActive || status === "EXPIRED") && <p className="text-sm text-slate-600">{isActive ? "Expires" : "Expired"} {formatBookingExpiry(booking.expires_at)}</p>}
-                </div>
-                <StatusBadge tone={tone[status]}>{stage[status]}</StatusBadge>
-              </header>
-              {booking.source_order_id && <p className="text-sm text-slate-600">Converted from order #{booking.source_order_id}</p>}
-              <BookingItems items={booking.items} />
-              {booking.converted_order_id && <p className="text-sm text-slate-600">Order #{booking.converted_order_id}</p>}
-              {isActive && booking.extension_status !== "NONE" && <p className="text-sm text-slate-700">{extensionMessages[booking.extension_status]}</p>}
-              {admin && booking.extension_reason && <p className="whitespace-pre-wrap break-words text-sm text-slate-600">{booking.extension_reason}</p>}
-              {!admin && isActive && (
-                <div className="flex flex-wrap gap-2">
-                  <Link to={`/order-customer?booking=${booking.id}`} className="inline-flex h-10 items-center rounded-xl bg-indigo-600 px-4 text-sm font-medium text-white hover:bg-indigo-700">Place order</Link>
-                  <Button variant="secondary" disabled={busy} onClick={() => openEditor(booking)}>Edit booking</Button>
-                  {booking.extension_status === "NONE" && (
-                    <Button variant="secondary" disabled={busy} onClick={() => { setRequestingId(booking.id); setReason(""); }}>Request 24 more hours</Button>
-                  )}
-                  <Button variant="ghost" disabled={busy} onClick={() => {
-                    if (window.confirm("Cancel this booking and release all reserved stock?")) {
-                      runAction(() => api.cancelBooking(booking.id, token), () => { setEditor(null); setRequestingId(null); });
-                    }
-                  }}>Cancel booking</Button>
-                </div>
-              )}
-              {!admin && isActive && requestingId === booking.id && booking.extension_status === "NONE" && (
-                <form className="space-y-2 rounded-xl bg-slate-50 p-3" onSubmit={(event) => {
-                  event.preventDefault();
-                  runAction(() => api.requestBookingExtension(booking.id, reason, token), () => setRequestingId(null));
-                }}>
-                  <Field label="Reason for extending (optional)">
-                    <TextInput value={reason} maxLength={500} onChange={(event) => setReason(event.target.value)} />
-                  </Field>
-                  <Button type="submit" size="sm" disabled={busy}>Send request</Button>
-                  <Button variant="ghost" size="sm" onClick={() => setRequestingId(null)}>Close</Button>
-                </form>
-              )}
-              {admin && isActive && pending && (
-                <div className="flex flex-wrap gap-2">
-                  <Button disabled={busy} onClick={() => runAction(() => api.decideBookingExtension(booking.id, "APPROVED", token))}>Approve 24 hours</Button>
-                  <Button variant="secondary" disabled={busy} onClick={() => runAction(() => api.decideBookingExtension(booking.id, "DECLINED", token))}>Decline</Button>
-                </div>
-              )}
-            </article>
-          );
-        })}
-      </div>
+      <BookingHistoryTable
+        bookings={displayedBookings}
+        loading={loading}
+        loadError={loadError}
+        staff={admin}
+        renderActions={admin ? renderStaffActions : renderCustomerActions}
+      />
     </div>
   );
 }

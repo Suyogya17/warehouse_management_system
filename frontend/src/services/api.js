@@ -803,6 +803,8 @@ export const api = {
     apiRequest(`/order-bookings/${id}`, { method: "PUT", body: JSON.stringify({ booking_version: version, items }) }, token),
   cancelBooking: (id, token) =>
     apiRequest(`/order-bookings/${id}/cancel`, { method: "POST" }, token),
+  deleteCancelledBooking: (id, token) =>
+    apiRequest(`/order-bookings/${id}`, { method: "DELETE" }, token),
   requestBookingExtension: (id, reason, token) =>
     apiRequest(`/order-bookings/${id}/extension`, { method: "POST", body: JSON.stringify({ reason }) }, token),
   decideBookingExtension: (id, decision, token) =>

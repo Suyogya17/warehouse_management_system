@@ -59,13 +59,13 @@ const getMovementReference = (movement) => {
   const type = String(movement.movement_type || "").toUpperCase();
 
   if (type === "ORDER_OUT" || type === "DELIVERY_REVERSAL") {
-    if (movement.delivery_note_number) parts.push(`Delivery ${movement.delivery_note_number}`);
+    parts.push(movement.delivery_note_number ? `DN: ${movement.delivery_note_number}` : "DN not assigned");
     if (movement.order_customer_name) parts.push(`Customer: ${movement.order_customer_name}`);
   }
 
   if (movement.notes) parts.push(movement.notes);
   if (movement.warehouse_name) parts.push(movement.warehouse_name);
-  if (movement.reference_type && movement.reference_id) {
+  if (movement.reference_type && movement.reference_id && referenceType !== "order") {
     parts.push(`${movement.reference_type} #${movement.reference_id}`);
   }
   return parts.join(" · ") || "-";
@@ -219,9 +219,8 @@ export default function ProductLedgerPage() {
     const shortageRows = shortageEvents.map((event) => {
       const raw = new Date(event.verified_at || event.closed_at || event.order_placed_at || Date.now());
       const details = [
-        event.delivery_note_numbers ? `DN ${event.delivery_note_numbers}` : "",
+        event.delivery_note_numbers ? `DN: ${event.delivery_note_numbers}` : "DN not assigned",
         event.customer_name ? `Customer: ${event.customer_name}` : "",
-        `Order #${event.order_id}`,
         `${formatNumber(event.affected_pairs)} pairs — no stock deducted`,
         event.verification_note || "",
       ].filter(Boolean);
@@ -370,7 +369,7 @@ export default function ProductLedgerPage() {
       const reservationSheet = XLSX.utils.json_to_sheet(
         reservations.map((row) => ({
           "FG.ID": String(selectedFG.id ?? ""),
-          "Order #": row.order_id,
+          "DN Number": row.delivery_note_number || "DN not assigned",
           Date: row.ordered_at ? toDateInputValue(new Date(row.ordered_at)) : "",
           Status: row.status,
           Dealer: row.dealer_name || "-",
@@ -585,7 +584,7 @@ export default function ProductLedgerPage() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-slate-200 bg-white">
-                      <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-400">Order</th>
+                      <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-400">DN Number</th>
                       <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-400">Status</th>
                       <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-400">Dealer / Customer</th>
                       <th className="px-4 py-3 text-right text-xs font-semibold uppercase text-amber-600">Reserved</th>
@@ -594,7 +593,9 @@ export default function ProductLedgerPage() {
                   <tbody className="divide-y divide-slate-100 bg-white">
                     {reservations.map((row) => (
                       <tr key={row.order_id}>
-                        <td className="px-4 py-3 font-semibold text-slate-700">#{row.order_id}</td>
+                        <td className="px-4 py-3 font-semibold text-slate-700">
+                          {row.delivery_note_number || "DN not assigned"}
+                        </td>
                         <td className="px-4 py-3"><StatusBadge tone="warning">{row.status}</StatusBadge></td>
                         <td className="px-4 py-3 text-slate-600">
                           <p className="font-medium">{row.dealer_name || "-"}</p>

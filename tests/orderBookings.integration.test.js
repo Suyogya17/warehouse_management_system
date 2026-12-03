@@ -68,10 +68,12 @@ test('stock bookings and orders share inventory through the authenticated API', 
   ];
   const migration = await readFile(path.join(__dirname, '../migrations/0006_order_bookings.sql'), 'utf8');
   for (const statement of [...schema, ...migration.split('-- migrate:split')]) await query(statement);
-  const conversionMigration = await readFile(path.join(__dirname, '../migrations/0007_pending_order_bookings.sql'), 'utf8');
   const migrationConnection = await getClient();
   try {
-    for (const statement of conversionMigration.split('-- migrate:split')) await migrationConnection.query(statement);
+    for (const filename of ['0007_pending_order_bookings.sql', '0008_cancelled_booking_deletion.sql']) {
+      const sql = await readFile(path.join(__dirname, '../migrations', filename), 'utf8');
+      for (const statement of sql.split('-- migrate:split')) await migrationConnection.query(statement);
+    }
   } finally {
     migrationConnection.release();
   }
@@ -283,9 +285,49 @@ test('stock bookings and orders share inventory through the authenticated API', 
   const finalBooking = await getBooking(sourceBookingId);
   assert.equal(finalBooking.converted_order_id, placedAgain.data.id);
   assert.equal(finalBooking.source_order_id, sourceOrderId);
+  await request(`/bookings/${sourceBookingId}`, 3, 'DELETE', undefined, 409);
+  await request(`/bookings/${expiringId}`, 3, 'DELETE', undefined, 409);
 
   const allocatedOrder = await request('/orders', 2, 'POST', { ...orderDetails, items: [line(6, 10)] }, 201);
   const allocatedConversion = await request(`/bookings/from-order/${allocatedOrder.data.id}`, 4, 'POST', undefined, 409);
   assert.equal(allocatedConversion.code, 'PRODUCT_NOT_BOOKABLE');
   assert.equal((await query('SELECT status FROM orders WHERE id = ?', [allocatedOrder.data.id]))[0].status, 'PENDING');
+
+  const orderToCancel = await request('/orders', 1, 'POST', { ...orderDetails, items: [line(2, 10)] }, 201);
+  const cancelConversionUrl = `/bookings/from-order/${orderToCancel.data.id}`;
+  const pendingCancellation = await request(cancelConversionUrl, 3, 'POST', undefined, 201);
+  const cancelledBookingId = pendingCancellation.data.booking_id;
+  const cancelledBookingUrl = `/bookings/${cancelledBookingId}`;
+  await request(cancelledBookingUrl, 3, 'DELETE', undefined, 409);
+  assert.equal(await availability(2), 10);
+  await request(`${cancelledBookingUrl}/cancel`, 1, 'POST');
+  assert.equal(await availability(2), 20);
+  assert.equal((await getBooking(cancelledBookingId)).status, 'CANCELLED');
+  await request(cancelledBookingUrl, 1, 'DELETE', undefined, 403);
+  await request(cancelledBookingUrl, 4, 'DELETE', undefined, 403);
+  await Promise.all([
+    request(cancelledBookingUrl, 3, 'DELETE'),
+    request(cancelledBookingUrl, 3, 'DELETE'),
+  ]);
+  assert.equal(await availability(2), 20);
+  await request(cancelledBookingUrl, 1, 'GET', undefined, 404);
+  for (const { url, user } of [{ url: '/bookings', user: 1 }, { url: '/bookings/admin', user: 3 }]) {
+    const { data } = await request(url, user);
+    assert.ok(data.every((row) => row.id !== cancelledBookingId));
+  }
+  const [archivedBooking] = await query('SELECT status, deleted_by, source_order_id FROM order_bookings WHERE id = ?', [cancelledBookingId]);
+  assert.deepEqual(
+    [archivedBooking.status, archivedBooking.deleted_by, archivedBooking.source_order_id],
+    ['CANCELLED', 3, orderToCancel.data.id]
+  );
+  const ordersAfterDeletion = await request('/orders?status=BOOKED&include_items=0', 1);
+  const linkedOrder = ordersAfterDeletion.data.find((order) => order.id === orderToCancel.data.id);
+  assert.equal(linkedOrder.stock_booking_id, cancelledBookingId);
+  assert.equal(Number(linkedOrder.stock_booking_deleted), 1);
+  await request(cancelConversionUrl, 3, 'POST', undefined, 409);
+  const [deletionAudit] = await query(
+    "SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'BOOKING_DELETED' AND record_id = ?",
+    [cancelledBookingId]
+  );
+  assert.equal(Number(deletionAudit.count), 1);
 });

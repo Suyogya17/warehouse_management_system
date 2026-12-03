@@ -26,6 +26,8 @@ const bookingFields = `
 const bookingHistoryFields = async () => `${bookingFields}, ${
   await hasColumn('order_bookings', 'source_order_id') ? 'b.source_order_id' : 'NULL AS source_order_id'
 }`;
+const visibleBookingCondition = async () =>
+  await hasColumn('order_bookings', 'deleted_at') ? 'b.deleted_at IS NULL' : '1 = 1';
 
 const execute = async (res, next, handler) => {
   try {
@@ -57,7 +59,8 @@ const loadItems = async (bookings) => {
 
 const listMine = (req, res, next) => execute(res, next, async () => {
   const rows = await query(
-    `SELECT ${await bookingHistoryFields()} FROM order_bookings b WHERE b.user_id = ?
+    `SELECT ${await bookingHistoryFields()} FROM order_bookings b
+     WHERE b.user_id = ? AND ${await visibleBookingCondition()}
      ORDER BY (b.status = 'ACTIVE' AND b.expires_at > UTC_TIMESTAMP(3)) DESC, b.id DESC LIMIT 100`,
     [req.user.id]
   );
@@ -78,6 +81,7 @@ const listAdmin = (req, res, next) => execute(res, next, async () => {
   const rows = await query(
     `SELECT ${await bookingHistoryFields()}, u.name AS customer_name
      FROM order_bookings b JOIN users u ON u.id = b.user_id
+     WHERE ${await visibleBookingCondition()}
      ORDER BY (b.status = 'ACTIVE' AND b.expires_at > UTC_TIMESTAMP(3)) DESC,
               (b.extension_status = 'REQUESTED') DESC, b.id DESC LIMIT 100`
   );
@@ -92,7 +96,8 @@ const bookingIdFrom = (req) => {
 
 const getMine = (req, res, next) => execute(res, next, async () => {
   const rows = await query(
-    `SELECT ${await bookingHistoryFields()} FROM order_bookings b WHERE b.user_id = ? AND b.id = ?`,
+    `SELECT ${await bookingHistoryFields()} FROM order_bookings b
+     WHERE b.user_id = ? AND b.id = ? AND ${await visibleBookingCondition()}`,
     [req.user.id, bookingIdFrom(req)]
   );
   if (!rows.length) throw bookingError(404, 'Booking not found.');
@@ -131,8 +136,13 @@ const convertPendingOrder = (req, res, next) => execute(res, next, async () => {
       throw bookingError(409, 'The order changed. Reload it before converting.');
     }
     if (order.status === 'BOOKED') {
-      const [existing] = await tx('SELECT id FROM order_bookings WHERE source_order_id = ?', [orderId]);
+      const supportsDeletion = await hasColumn('order_bookings', 'deleted_at', tx);
+      const [existing] = await tx(
+        `SELECT id${supportsDeletion ? ', deleted_at' : ''} FROM order_bookings WHERE source_order_id = ?`,
+        [orderId]
+      );
       if (!existing) throw bookingError(409, 'This order was already converted to a booking.');
+      if (existing.deleted_at) throw bookingError(409, 'This order was converted to a booking that was later deleted.');
       await tx('COMMIT');
       return res.json({ success: true, data: { order_id: orderId, booking_id: existing.id, status: 'BOOKED' } });
     }
@@ -221,10 +231,11 @@ const convertPendingOrder = (req, res, next) => execute(res, next, async () => {
 const mutate = (req, res, next, change, action) => execute(res, next, async () => {
   const id = bookingIdFrom(req);
   const client = await getClient();
+  let changed;
   try {
     await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
     await client.query('START TRANSACTION');
-    await change(client, id);
+    changed = await change(client, id);
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
@@ -232,6 +243,7 @@ const mutate = (req, res, next, change, action) => execute(res, next, async () =
   } finally {
     client.release();
   }
+  if (changed === false) return res.json({ success: true });
   clearCache();
   await auditLog({
     userId: req.user.id,
@@ -244,6 +256,21 @@ const mutate = (req, res, next, change, action) => execute(res, next, async () =
   });
   return res.json({ success: true });
 });
+
+const deleteCancelled = (req, res, next) => mutate(req, res, next, async (client, id) => {
+  if (!(await hasColumn('order_bookings', 'deleted_at', client.query))) {
+    throw bookingError(503, 'Deleting cancelled bookings requires migration 0008.', 'BOOKING_DELETION_SCHEMA_REQUIRED');
+  }
+  const [booking] = await client.query('SELECT status, deleted_at FROM order_bookings WHERE id = ? FOR UPDATE', [id]);
+  if (!booking) throw bookingError(404, 'Booking not found.');
+  if (booking.status !== 'CANCELLED') throw bookingError(409, 'Only cancelled bookings can be deleted.');
+  if (booking.deleted_at) return false;
+
+  await client.query(
+    'UPDATE order_bookings SET deleted_at = UTC_TIMESTAMP(3), deleted_by = ?, version = version + 1 WHERE id = ?',
+    [req.user.id, id]
+  );
+}, 'BOOKING_DELETED');
 
 const cancel = (req, res, next) => mutate(req, res, next, async (client, id) => {
   const booking = await lockOwnedBooking(client, id, req.user.id);
@@ -314,4 +341,4 @@ const decideExtension = (req, res, next) => {
   }, `BOOKING_EXTENSION_${decision}`);
 };
 
-module.exports = { cancel, convertPendingOrder, decideExtension, getCurrent, getMine, listAdmin, listMine, requestExtension };
+module.exports = { cancel, convertPendingOrder, decideExtension, deleteCancelled, getCurrent, getMine, listAdmin, listMine, requestExtension };

@@ -2951,7 +2951,9 @@ export default function OrdersPage() {
                       {displayStatus === "BOOKED" ? "Converted to booking" : displayStatus}
                     </StatusBadge>
                     {row.stock_booking_id && (
-                      <p className="text-xs text-slate-600">Booking #{row.stock_booking_id}</p>
+                      <p className="text-xs text-slate-600">
+                        {row.stock_booking_deleted ? "Deleted booking" : "Booking"} #{row.stock_booking_id}
+                      </p>
                     )}
                     {Number(row.warehouse_fulfillment_count || 0) > 0 ? (
                       <div className="text-xs text-slate-500">

@@ -14,6 +14,7 @@ router.get('/admin', manageBookings, bookings.listAdmin);
 router.post('/from-order/:id', manageBookings, bookings.convertPendingOrder);
 router.get('/:id', customer, bookings.getMine);
 router.put('/:id', customer, (req, res, next) => orders.create(req, res, next, 'edit'));
+router.delete('/:id', authorize('ADMIN'), bookings.deleteCancelled);
 router.post('/:id/cancel', customer, bookings.cancel);
 router.post('/:id/extension', customer, bookings.requestExtension);
 router.patch('/:id/extension', manageBookings, bookings.decideExtension);

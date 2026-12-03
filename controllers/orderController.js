@@ -1593,6 +1593,7 @@ const getAll = async (req, res, next) => {
       supportsDeliveryNotePrintedAt,
       supportsDeliveryNotePrintCount,
       supportsBookingSource,
+      supportsBookingDeletion,
     ] =
       await Promise.all([
         hasColumn('orders', 'cancellation_code'),
@@ -1612,6 +1613,7 @@ const getAll = async (req, res, next) => {
         hasColumn('orders', 'delivery_note_printed_at'),
         hasColumn('orders', 'delivery_note_print_count'),
         hasColumn('order_bookings', 'source_order_id'),
+        hasColumn('order_bookings', 'deleted_at'),
       ]);
     const params = [];
     const conditions = [];
@@ -1808,7 +1810,10 @@ const getAll = async (req, res, next) => {
               },
               o.stock_deducted,
               o.delivery_note_number,
-              ${supportsBookingSource ? '(SELECT b.id FROM order_bookings b WHERE b.source_order_id = o.id) AS stock_booking_id' : 'NULL AS stock_booking_id'},
+              ${supportsBookingSource ? 'source_booking.id AS stock_booking_id' : 'NULL AS stock_booking_id'},
+              ${supportsBookingSource && supportsBookingDeletion
+                ? '(source_booking.deleted_at IS NOT NULL) AS stock_booking_deleted'
+                : '0 AS stock_booking_deleted'},
               o.confirmed_by,
               o.confirmed_at,
               o.packed_by,
@@ -1833,6 +1838,7 @@ const getAll = async (req, res, next) => {
               u_packed.name AS packed_by_name,
               u_delivered.name AS delivered_by_name
        FROM orders o
+       ${supportsBookingSource ? 'LEFT JOIN order_bookings source_booking ON source_booking.source_order_id = o.id' : ''}
        LEFT JOIN users u_created ON u_created.id = o.created_by
        ${
          supportsParentDealer

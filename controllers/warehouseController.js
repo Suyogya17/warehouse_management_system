@@ -250,7 +250,10 @@ const getStock = async (req, res, next) => {
 const getMovements = async (req, res, next) => {
   try {
     const { limit, offset } = getPagination(req.query, { defaultLimit: 100, maxLimit: 10000 });
-    const supportsDeliveryNoteNumber = await hasColumn('orders', 'delivery_note_number');
+    const [supportsDeliveryNoteNumber, supportsWarehouseDeliveryNotes] = await Promise.all([
+      hasColumn('orders', 'delivery_note_number'),
+      hasTable('order_warehouse_delivery_notes'),
+    ]);
     const params = [];
     const filters = [];
 
@@ -278,12 +281,18 @@ const getMovements = async (req, res, next) => {
               fg.unit,
               w.name AS warehouse_name,
               o.customer_name AS order_customer_name,
-              ${supportsDeliveryNoteNumber ? 'o.delivery_note_number' : 'NULL'} AS delivery_note_number,
+              ${supportsWarehouseDeliveryNotes
+                ? `COALESCE(warehouse_note.delivery_note_number, ${supportsDeliveryNoteNumber ? 'o.delivery_note_number' : 'NULL'})`
+                : supportsDeliveryNoteNumber ? 'o.delivery_note_number' : 'NULL'} AS delivery_note_number,
               u.name AS created_by_name
        FROM finished_good_warehouse_movements m
        JOIN finished_goods fg ON fg.id = m.finished_good_id
        JOIN warehouses w ON w.id = m.warehouse_id
        LEFT JOIN orders o ON m.reference_type = 'order' AND o.id = m.reference_id
+       ${supportsWarehouseDeliveryNotes ? `LEFT JOIN order_warehouse_delivery_notes warehouse_note
+         ON warehouse_note.order_id = o.id
+        AND warehouse_note.warehouse_id = m.warehouse_id
+        AND warehouse_note.status NOT IN ('VOID', 'REASSIGNED')` : ''}
        LEFT JOIN users u ON u.id = m.created_by
        ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''}
        ORDER BY m.created_at DESC, m.id DESC
@@ -323,9 +332,10 @@ const getReservations = async (req, res, next) => {
       });
     }
 
-    const [supportsAllocationStatus, supportsDeliveryNoteNumber] = await Promise.all([
+    const [supportsAllocationStatus, supportsDeliveryNoteNumber, supportsWarehouseDeliveryNotes] = await Promise.all([
       hasColumn('order_item_warehouse_allocations', 'allocation_status'),
       hasColumn('orders', 'delivery_note_number'),
+      hasTable('order_warehouse_delivery_notes'),
     ]);
     const reservedExpression = supportsAllocationStatus
       ? `GREATEST(
@@ -344,16 +354,28 @@ const getReservations = async (req, res, next) => {
               o.status,
               o.customer_name,
               o.created_at AS ordered_at,
-              ${supportsDeliveryNoteNumber ? 'o.delivery_note_number' : 'NULL'} AS delivery_note_number,
+              ${supportsWarehouseDeliveryNotes
+                ? `COALESCE(warehouse_notes.delivery_note_numbers, ${supportsDeliveryNoteNumber ? 'o.delivery_note_number' : 'NULL'})`
+                : supportsDeliveryNoteNumber ? 'o.delivery_note_number' : 'NULL'} AS delivery_note_number,
               u.name AS dealer_name,
               SUM(${reservedExpression}) AS reserved_quantity
        FROM order_items oi
        JOIN orders o ON o.id = oi.order_id
        LEFT JOIN users u ON u.id = o.created_by
+       ${supportsWarehouseDeliveryNotes ? `LEFT JOIN (
+         SELECT order_id,
+                GROUP_CONCAT(DISTINCT delivery_note_number
+                  ORDER BY delivery_note_number SEPARATOR ', ') AS delivery_note_numbers
+         FROM order_warehouse_delivery_notes
+         WHERE status NOT IN ('VOID', 'REASSIGNED')
+         GROUP BY order_id
+       ) warehouse_notes ON warehouse_notes.order_id = o.id` : ''}
        WHERE oi.finished_good_id = ?
          AND o.status IN ('PENDING', 'CONFIRMED', 'PACKED')
        GROUP BY o.id, o.status, o.customer_name, o.created_at,
-                ${supportsDeliveryNoteNumber ? 'o.delivery_note_number' : 'u.id'}, u.name
+                ${supportsDeliveryNoteNumber ? 'o.delivery_note_number,' : ''}
+                ${supportsWarehouseDeliveryNotes ? 'warehouse_notes.delivery_note_numbers,' : ''}
+                u.id, u.name
        HAVING SUM(${reservedExpression}) > 0
        ORDER BY o.created_at DESC, o.id DESC`,
       [finishedGoodId]
